@@ -1,0 +1,2160 @@
+From 43668c5f7aa881017d9286d1fcb628ff3bee10aa Mon Sep 17 00:00:00 2001
+From: mnairSkMS <309693688+mnairSkMS@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:17:52 +0530
+Subject: [PATCH] feat(mxl): MXL Input and MXL Output blocks
+
+MXL (Media eXchange Layer) shares raw video and audio between processes on
+one host through a domain on a tmpfs. The blocks use the gst-mxl-rs plugin
+(mxlsrc, mxlsink) and are hidden from the palette when it is missing.
+
+MXL Input reads each flow in a pipeline of its own (mxlsrc ! appsink) on the
+flow's clock and base time, and feeds it into the flow through a live
+bridge appsrc, so grain timing is kept between senders. A plain mxlsrc
+whose writer goes away waits for ever and does not pick up the next writer,
+so a watchdog restarts a reader silent for 3 s, then every 1 s until media
+returns, and reports the loss as a warning. delay_ms (default 500) shifts
+timestamps so grains that arrive late still play.
+
+MXL Output adapts what arrives: GPU memory is downloaded and encoded video
+refused (download_front), video converted to v210, audio to 48 kHz
+interleaved Float32. An MXL writer does not wait for its readers, so a
+stalled reader cannot hold up the flow.
+
+Domains must be on an allowlist (STROM_MXL_DOMAINS, default /run/mxl) and
+exist; flow ids must be UUIDs.
+
+Tests: unit tests for the allowlist, flow ids, watchdog decisions and the
+timestamp shift; integration tests against the real plugin (skip without
+it): v210 and Float32 conversion, encoded video refused, a stalled reader
+does not slow the flow, the input reads on the flow's clock, and the input
+reattaches after a writer restart (fails with the watchdog disabled); the
+internal pipeline thread priority guard covers MXL Input.
+
+Upstream notes: two mxlsrc findings.
+---
+ backend/src/blocks/builtin/mod.rs             |   6 +
+ backend/src/blocks/builtin/mxl/input.rs       | 806 ++++++++++++++++++
+ backend/src/blocks/builtin/mxl/mod.rs         | 302 +++++++
+ backend/src/blocks/builtin/mxl/output.rs      | 312 +++++++
+ .../internal_pipeline_thread_priority_test.rs |  63 ++
+ backend/tests/it/main.rs                      |   1 +
+ backend/tests/it/mxl_blocks_test.rs           | 508 +++++++++++
+ docs/UPSTREAM_NOTES.md                        |  35 +
+ 8 files changed, 2033 insertions(+)
+ create mode 100644 backend/src/blocks/builtin/mxl/input.rs
+ create mode 100644 backend/src/blocks/builtin/mxl/mod.rs
+ create mode 100644 backend/src/blocks/builtin/mxl/output.rs
+ create mode 100644 backend/tests/it/mxl_blocks_test.rs
+
+diff --git a/backend/src/blocks/builtin/mod.rs b/backend/src/blocks/builtin/mod.rs
+index 9030cef1..bc9bbdce 100644
+--- a/backend/src/blocks/builtin/mod.rs
++++ b/backend/src/blocks/builtin/mod.rs
+@@ -28,6 +28,7 @@ pub mod meter;
+ pub mod mixer;
+ pub mod mpegtssrt;
+ pub mod mpegtssrt_input;
++pub mod mxl;
+ pub mod ndi;
+ pub mod recorder;
+ pub(crate) mod refusal;
+@@ -137,6 +138,9 @@ pub fn get_all_builtin_blocks() -> Vec<BlockDefinition> {
+     // Add MPEG-TS/SRT Input blocks
+     blocks.extend(mpegtssrt_input::get_blocks());
+ 
++    // Add MXL blocks
++    blocks.extend(mxl::get_blocks());
++
+     // Add NDI blocks
+     blocks.extend(ndi::get_blocks());
+ 
+@@ -216,6 +220,8 @@ pub fn get_builder(block_definition_id: &str) -> Option<Arc<dyn BlockBuilder>> {
+         "builtin.efpsrt_input" => Some(Arc::new(efpsrt_input::EfpSrtInputBuilder)),
+         "builtin.mpegtssrt_output" => Some(Arc::new(mpegtssrt::MpegTsSrtOutputBuilder)),
+         "builtin.mpegtssrt_input" => Some(Arc::new(mpegtssrt_input::MpegTsSrtInputBuilder)),
++        "builtin.mxl_input" => Some(Arc::new(mxl::MxlInputBuilder)),
++        "builtin.mxl_output" => Some(Arc::new(mxl::MxlOutputBuilder)),
+         "builtin.ndi_input" => Some(Arc::new(ndi::NDIInputBuilder)),
+         "builtin.ndi_output" => Some(Arc::new(ndi::NDIOutputBuilder)),
+         "builtin.recorder" => Some(Arc::new(recorder::RecorderBuilder)),
+diff --git a/backend/src/blocks/builtin/mxl/input.rs b/backend/src/blocks/builtin/mxl/input.rs
+new file mode 100644
+index 00000000..6f7dfeee
+--- /dev/null
++++ b/backend/src/blocks/builtin/mxl/input.rs
+@@ -0,0 +1,806 @@
++//! MXL Input: reads MXL flows into the flow, one reader pipeline per flow.
++//!
++//! Each flow is read by `mxlsrc ! appsink` in a pipeline of its own, and its
++//! samples are pushed into a live appsrc in the flow (`live_bridge_appsrc`),
++//! which is the block's output. The reader pipelines run on the flow's clock
++//! and base time, so `mxlsrc`'s timestamps (the grain's time, in running time
++//! of its pipeline) mean the same in the flow: the video and audio of one
++//! sender stay together, and two senders keep the timing MXL gave them.
++//!
++//! **Why a pipeline of its own.** An `mxlsrc` whose writer goes away neither
++//! errors nor ends, and does not pick up a writer that takes the flow id
++//! afterwards: it waits for ever. The block's watchdog restarts the reader
++//! when a flow has been silent for [`STALL`], and keeps retrying every
++//! [`RETRY`] until media comes again. Restarting a pipeline of its own never
++//! changes the state of the flow, which keeps running (the mixer shows the
++//! source as it shows any silent input). It also keeps `mxlsrc`'s state
++//! changes out of the flow: in v1.1.0 it holds its lock while it pushes caps,
++//! which can deadlock a pipeline whose pads are blocked until it plays.
++//!
++//! **The delay.** A grain is stamped with the time it was made, and reaches
++//! the reader some milliseconds later (more for a writer that is behind its own
++//! clock). The block adds `delay_ms` to every timestamp so media arrives
++//! before its time and a syncing consumer does not drop it. The appsrc still
++//! reports a minimum latency of 0: shifted, the media is not late.
++//!
++//! What the block does about a lost source is only to report it (a warning on
++//! the flow's bus and in the log). What a mixer should show instead is a
++//! decision for the operator, not made here.
++
++use super::output::common_properties;
++use super::{check_domain, domain_path, domain_property, flow_ids, mode};
++use crate::blocks::{
++    live_bridge_appsrc, BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder,
++    BusMessageConnectFn, APPSRC_MAX_BYTES_AUDIO, APPSRC_MAX_BYTES_VIDEO,
++};
++use crate::gst::SessionThreadConfig;
++use gstreamer as gst;
++use gstreamer::glib;
++use gstreamer::prelude::*;
++use gstreamer_app as gst_app;
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Arc, Mutex, Weak};
++use std::time::{Duration, Instant};
++use strom_types::block::StreamMode;
++use strom_types::{block::*, PropertyValue, *};
++use tracing::{debug, info, warn};
++
++/// How long a flow may be silent before its reader is restarted. A 25 fps
++/// flow misses 75 grains in it.
++pub(super) const STALL: Duration = Duration::from_secs(3);
++/// How often a silent flow's reader is restarted after that.
++pub(super) const RETRY: Duration = Duration::from_secs(1);
++/// How often the watchdog looks. Finer than [`STALL`], so a stall is found
++/// within one poll of crossing it.
++const POLL: Duration = Duration::from_millis(250);
++/// How often the watchdog logs each reader's counts, at debug level.
++const STATS_EVERY: Duration = Duration::from_secs(30);
++/// Default of `delay_ms`. A reader behind a 1080p writer on a busy host was
++/// measured up to 669 ms late; 500 ms covers it in all but rare stalls.
++pub(super) const DEFAULT_DELAY_MS: i64 = 500;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Kind {
++    Video,
++    Audio,
++}
++
++impl Kind {
++    fn name(self) -> &'static str {
++        match self {
++            Kind::Video => "video",
++            Kind::Audio => "audio",
++        }
++    }
++    fn flow_property(self) -> &'static str {
++        match self {
++            Kind::Video => "video-flow-id",
++            Kind::Audio => "audio-flow-id",
++        }
++    }
++    /// The block's output element (the appsrc) for this stream.
++    fn element(self) -> &'static str {
++        match self {
++            Kind::Video => "video_src",
++            Kind::Audio => "audio_src",
++        }
++    }
++}
++
++/// What a reader's appsink callback records, for the watchdog. Atomics only:
++/// it is written once per buffer on the streaming thread.
++struct Activity {
++    epoch: Instant,
++    /// Milliseconds since `epoch` of the last buffer, or of the reader's last
++    /// start when that is later.
++    last_ms: AtomicU64,
++    buffers: AtomicU64,
++}
++
++impl Activity {
++    fn new(epoch: Instant) -> Self {
++        Self {
++            epoch,
++            last_ms: AtomicU64::new(0),
++            buffers: AtomicU64::new(0),
++        }
++    }
++
++    fn now_ms(&self, now: Instant) -> u64 {
++        now.saturating_duration_since(self.epoch).as_millis() as u64
++    }
++
++    fn touch(&self, now: Instant) {
++        self.last_ms.store(self.now_ms(now), Ordering::Relaxed);
++        self.buffers.fetch_add(1, Ordering::Relaxed);
++    }
++
++    fn idle(&self, now: Instant) -> Duration {
++        Duration::from_millis(
++            self.now_ms(now)
++                .saturating_sub(self.last_ms.load(Ordering::Relaxed)),
++        )
++    }
++}
++
++/// Watchdog bookkeeping of one reader. Only the watchdog thread changes it.
++#[derive(Default)]
++struct Watch {
++    last_restart: Option<Instant>,
++    lost_since: Option<Instant>,
++    /// Buffer count when the reader was found silent, to tell a return.
++    buffers_when_lost: u64,
++    restarts: u64,
++}
++
++/// What the watchdog should do with a reader now.
++#[derive(Debug, PartialEq, Eq)]
++enum Verdict {
++    /// Media is coming, or the reader is still inside its grace.
++    Fine,
++    /// Silent for [`STALL`] or more, and [`RETRY`] has passed since the last
++    /// restart: restart it.
++    Restart,
++    /// Silent, but restarted less than [`RETRY`] ago.
++    Wait,
++    /// Was lost, and media has come since.
++    Back,
++}
++
++fn judge(idle: Duration, watch: &Watch, buffers: u64, now: Instant) -> Verdict {
++    if idle < STALL {
++        if watch.lost_since.is_some() && buffers > watch.buffers_when_lost {
++            return Verdict::Back;
++        }
++        return Verdict::Fine;
++    }
++    match watch.last_restart {
++        Some(at) if now.saturating_duration_since(at) < RETRY => Verdict::Wait,
++        _ => Verdict::Restart,
++    }
++}
++
++struct Reader {
++    kind: Kind,
++    flow_id: String,
++    appsrc: glib::WeakRef<gst_app::AppSrc>,
++    pipeline: Mutex<Option<gst::Pipeline>>,
++    activity: Arc<Activity>,
++    watch: Mutex<Watch>,
++}
++
++/// The block's state. Owned by its handler on the flow's bus, which the flow
++/// disconnects when it is torn down; dropping it stops the readers.
++struct MxlInput {
++    block_id: String,
++    domain: String,
++    delay: gst::ClockTime,
++    readers: Vec<Reader>,
++    main_pipeline: glib::WeakRef<gst::Pipeline>,
++    thread_config: SessionThreadConfig,
++    started: AtomicBool,
++    stop: Arc<AtomicBool>,
++}
++
++impl MxlInput {
++    /// Start every reader and the watchdog, once the flow plays (the readers
++    /// need its clock and base time). Later calls do nothing.
++    fn start(self: &Arc<Self>) {
++        if self.started.swap(true, Ordering::SeqCst) {
++            return;
++        }
++        let now = Instant::now();
++        for reader in &self.readers {
++            // A reader gets a whole STALL from its first start before it is
++            // judged. A restart does not reset this: a flow that stays silent
++            // is retried every RETRY, not every STALL.
++            reader
++                .activity
++                .last_ms
++                .store(reader.activity.now_ms(now), Ordering::Relaxed);
++            self.restart(reader);
++        }
++        let weak = Arc::downgrade(self);
++        let stop = Arc::clone(&self.stop);
++        let spawned = std::thread::Builder::new()
++            .name("mxl-input-watch".to_string())
++            .spawn(move || watchdog(weak, stop));
++        if let Err(e) = spawned {
++            tracing::error!(
++                "MXL Input {}: could not start its watchdog: {}",
++                self.block_id,
++                e
++            );
++        }
++    }
++
++    /// (Re)start a reader: stop its pipeline, if any, and build a new one.
++    fn restart(&self, reader: &Reader) {
++        if let Some(old) = reader
++            .pipeline
++            .lock()
++            .unwrap_or_else(|p| p.into_inner())
++            .take()
++        {
++            let _ = old.set_state(gst::State::Null);
++        }
++        match self.build_reader(reader) {
++            Ok(pipeline) => {
++                *reader.pipeline.lock().unwrap_or_else(|p| p.into_inner()) = Some(pipeline);
++            }
++            Err(e) => warn!(
++                "MXL Input {}: could not start the {} reader of flow {}: {}",
++                self.block_id,
++                reader.kind.name(),
++                reader.flow_id,
++                e
++            ),
++        }
++    }
++
++    fn build_reader(&self, reader: &Reader) -> Result<gst::Pipeline, String> {
++        let main = self.main_pipeline.upgrade().ok_or("the flow is gone")?;
++        let (Some(clock), Some(base)) = (main.clock(), main.base_time()) else {
++            return Err("the flow has no clock yet".to_string());
++        };
++        let appsrc = reader
++            .appsrc
++            .upgrade()
++            .ok_or("the block's output is gone")?;
++
++        let pipeline = gst::Pipeline::with_name(&format!(
++            "mxl-input-{}-{}",
++            self.block_id,
++            reader.kind.name()
++        ));
++        let src = gst::ElementFactory::make("mxlsrc")
++            .name(format!("mxlsrc-{}", reader.kind.name()))
++            .property("domain", &self.domain)
++            .property(reader.kind.flow_property(), &reader.flow_id)
++            .build()
++            .map_err(|e| format!("mxlsrc: {}", e))?;
++        let sink = gst_app::AppSink::builder()
++            .name(format!("reader-appsink-{}", reader.kind.name()))
++            .sync(false)
++            .enable_last_sample(false)
++            .build();
++        pipeline
++            .add_many([&src, sink.upcast_ref()])
++            .map_err(|e| e.to_string())?;
++        src.link(&sink).map_err(|e| e.to_string())?;
++
++        let activity = Arc::clone(&reader.activity);
++        let delay = self.delay;
++        sink.set_callbacks(
++            gst_app::AppSinkCallbacks::builder()
++                .new_sample(move |sink| {
++                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
++                    activity.touch(Instant::now());
++                    forward(&sample, &appsrc, delay);
++                    Ok(gst::FlowSuccess::Ok)
++                })
++                .build(),
++        );
++
++        // Run on the flow's clock and base time: a running time means the same
++        // in both pipelines. No start time, so the base time stays.
++        pipeline.use_clock(Some(&clock));
++        pipeline.set_start_time(gst::ClockTime::NONE);
++        pipeline.set_base_time(base);
++        // Its threads work for the flow, and run with the flow's priority.
++        self.thread_config
++            .install_on_internal_pipeline(&pipeline, &self.block_id);
++
++        pipeline
++            .set_state(gst::State::Playing)
++            .map_err(|e| format!("the reader did not start: {}", e))?;
++        Ok(pipeline)
++    }
++
++    /// One watchdog round over the readers.
++    fn check(&self, now: Instant, stats_due: bool) {
++        for reader in &self.readers {
++            self.log_reader_errors(reader);
++            let idle = reader.activity.idle(now);
++            let buffers = reader.activity.buffers.load(Ordering::Relaxed);
++            let mut watch = reader.watch.lock().unwrap_or_else(|p| p.into_inner());
++            match judge(idle, &watch, buffers, now) {
++                Verdict::Fine | Verdict::Wait => {}
++                Verdict::Back => {
++                    let lost = watch
++                        .lost_since
++                        .take()
++                        .map(|t| now.saturating_duration_since(t))
++                        .unwrap_or_default();
++                    info!(
++                        "MXL Input {}: {} flow {} is back after {:.1} s ({} reattach(es))",
++                        self.block_id,
++                        reader.kind.name(),
++                        reader.flow_id,
++                        lost.as_secs_f64(),
++                        watch.restarts
++                    );
++                    watch.restarts = 0;
++                }
++                Verdict::Restart => {
++                    if watch.lost_since.is_none() {
++                        watch.lost_since = Some(now - idle);
++                        watch.buffers_when_lost = buffers;
++                        let message = format!(
++                            "MXL Input {}: no {} from flow {} in {} for {:.1} s; reattaching until it returns",
++                            self.block_id,
++                            reader.kind.name(),
++                            reader.flow_id,
++                            self.domain,
++                            idle.as_secs_f64()
++                        );
++                        warn!("{}", message);
++                        if let Some(appsrc) = reader.appsrc.upgrade() {
++                            gst::element_warning!(
++                                appsrc,
++                                gst::StreamError::Failed,
++                                ("{}", message)
++                            );
++                        }
++                    } else {
++                        debug!(
++                            "MXL Input {}: {} flow {} still silent ({:.1} s), reattaching",
++                            self.block_id,
++                            reader.kind.name(),
++                            reader.flow_id,
++                            idle.as_secs_f64()
++                        );
++                    }
++                    watch.last_restart = Some(now);
++                    watch.restarts += 1;
++                    drop(watch);
++                    self.restart(reader);
++                }
++            }
++            if stats_due {
++                debug!(
++                    "MXL Input {}: {} flow {}: {} buffers, last {} ms ago",
++                    self.block_id,
++                    reader.kind.name(),
++                    reader.flow_id,
++                    buffers,
++                    idle.as_millis()
++                );
++            }
++        }
++    }
++
++    /// Log what a reader pipeline posted as an error. The watchdog restarts a
++    /// reader that has stopped either way; this says why.
++    fn log_reader_errors(&self, reader: &Reader) {
++        let bus = reader
++            .pipeline
++            .lock()
++            .unwrap_or_else(|p| p.into_inner())
++            .as_ref()
++            .and_then(|p| p.bus());
++        let Some(bus) = bus else { return };
++        while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
++            if let gst::MessageView::Error(err) = msg.view() {
++                warn!(
++                    "MXL Input {}: {} reader of flow {} failed: {} ({:?})",
++                    self.block_id,
++                    reader.kind.name(),
++                    reader.flow_id,
++                    err.error(),
++                    err.debug()
++                );
++            }
++        }
++    }
++}
++
++impl Drop for MxlInput {
++    fn drop(&mut self) {
++        self.stop.store(true, Ordering::SeqCst);
++        for reader in &self.readers {
++            if let Some(p) = reader
++                .pipeline
++                .lock()
++                .unwrap_or_else(|p| p.into_inner())
++                .take()
++            {
++                let _ = p.set_state(gst::State::Null);
++            }
++        }
++        debug!("MXL Input {}: readers stopped", self.block_id);
++    }
++}
++
++/// Push one sample into the block's appsrc, `delay` later. A buffer without
++/// a timestamp is dropped: `mxlsrc` stamps every grain, and an unstamped
++/// buffer fails a muxer downstream and the whole flow with it.
++fn forward(sample: &gst::Sample, appsrc: &gst_app::AppSrc, delay: gst::ClockTime) {
++    let Some(buffer) = sample.buffer() else {
++        return;
++    };
++    let Some(pts) = buffer.pts() else { return };
++    let mut shifted = buffer.copy();
++    {
++        let Some(b) = shifted.get_mut() else { return };
++        b.set_pts(pts + delay);
++        if let Some(dts) = buffer.dts() {
++            b.set_dts(dts + delay);
++        }
++    }
++    // `caps_owned` on a caps ref is a refcount bump, not a deep copy.
++    let caps = sample.caps_owned();
++    let mut builder = gst::Sample::builder().buffer(&shifted);
++    if let Some(caps) = caps.as_ref() {
++        builder = builder.caps(caps);
++    }
++    // Flushing while the flow starts or stops; the next buffer tries again.
++    let _ = appsrc.push_sample(&builder.build());
++}
++
++/// Runs until the block's state is dropped or `stop` is set.
++fn watchdog(state: Weak<MxlInput>, stop: Arc<AtomicBool>) {
++    let mut last_stats = Instant::now();
++    loop {
++        std::thread::sleep(POLL);
++        if stop.load(Ordering::SeqCst) {
++            return;
++        }
++        let Some(state) = state.upgrade() else { return };
++        let now = Instant::now();
++        let stats_due = now.saturating_duration_since(last_stats) >= STATS_EVERY;
++        if stats_due {
++            last_stats = now;
++        }
++        state.check(now, stats_due);
++    }
++}
++
++/// The main pipeline an element is in.
++fn pipeline_of(element: &gst::Element) -> Option<gst::Pipeline> {
++    let mut current: Option<gst::Object> = Some(element.clone().upcast());
++    while let Some(obj) = current {
++        if let Ok(pipeline) = obj.clone().downcast::<gst::Pipeline>() {
++            return Some(pipeline);
++        }
++        current = obj.parent();
++    }
++    None
++}
++
++fn delay_ms(properties: &HashMap<String, PropertyValue>) -> Result<u64, BlockBuildError> {
++    let value = match properties.get("delay_ms") {
++        Some(PropertyValue::Int(i)) => *i,
++        Some(PropertyValue::UInt(u)) => *u as i64,
++        None => DEFAULT_DELAY_MS,
++        Some(other) => {
++            return Err(BlockBuildError::InvalidProperty(format!(
++                "MXL Input: `delay_ms` must be a number of milliseconds, got {:?}",
++                other
++            )))
++        }
++    };
++    if !(0..=10_000).contains(&value) {
++        return Err(BlockBuildError::InvalidProperty(format!(
++            "MXL Input: `delay_ms` must be 0 to 10000, got {}",
++            value
++        )));
++    }
++    Ok(value as u64)
++}
++
++fn output_pads(mode: StreamMode) -> Vec<ExternalPad> {
++    let mut pads = Vec::new();
++    if mode.has_video() {
++        pads.push(ExternalPad {
++            label: Some("V0".to_string()),
++            name: "video_out".to_string(),
++            media_type: MediaType::Video,
++            internal_element_id: Kind::Video.element().to_string(),
++            internal_pad_name: "src".to_string(),
++        });
++    }
++    if mode.has_audio() {
++        pads.push(ExternalPad {
++            label: Some("A0".to_string()),
++            name: "audio_out".to_string(),
++            media_type: MediaType::Audio,
++            internal_element_id: Kind::Audio.element().to_string(),
++            internal_pad_name: "src".to_string(),
++        });
++    }
++    pads
++}
++
++/// MXL Input block builder.
++pub struct MxlInputBuilder;
++
++impl BlockBuilder for MxlInputBuilder {
++    fn get_external_pads(
++        &self,
++        properties: &HashMap<String, PropertyValue>,
++    ) -> Option<ExternalPads> {
++        Some(ExternalPads {
++            inputs: vec![],
++            outputs: output_pads(mode(properties)),
++        })
++    }
++
++    fn build(
++        &self,
++        instance_id: &str,
++        properties: &HashMap<String, PropertyValue>,
++        ctx: &BlockBuildContext,
++    ) -> Result<BlockBuildResult, BlockBuildError> {
++        if gst::ElementFactory::find("mxlsrc").is_none() {
++            return Err(BlockBuildError::MissingPlugin(
++                "MXL Input needs the mxlsrc element (gst-mxl-rs), which is not installed"
++                    .to_string(),
++            ));
++        }
++        let mode = mode(properties);
++        let domain = domain_path(&check_domain(&domain_property(properties), "MXL Input")?);
++        let (video_flow, audio_flow) = flow_ids(properties, mode, "MXL Input")?;
++        let delay = gst::ClockTime::from_mseconds(delay_ms(properties)?);
++
++        let epoch = Instant::now();
++        let mut elements: Vec<(String, gst::Element)> = Vec::new();
++        let mut readers = Vec::new();
++        for (kind, flow, max_bytes) in [
++            (Kind::Video, video_flow, APPSRC_MAX_BYTES_VIDEO),
++            (Kind::Audio, audio_flow, APPSRC_MAX_BYTES_AUDIO),
++        ] {
++            let Some(flow_id) = flow else { continue };
++            let id = format!("{}:{}", instance_id, kind.element());
++            // Leaks the oldest media when the flow cannot keep up: a live
++            // source should show the newest frame, not a backlog.
++            let appsrc = live_bridge_appsrc(max_bytes)
++                .name(&id)
++                .leaky_type(gst_app::AppLeakyType::Downstream)
++                .build();
++            readers.push(Reader {
++                kind,
++                flow_id,
++                appsrc: appsrc.downgrade(),
++                pipeline: Mutex::new(None),
++                activity: Arc::new(Activity::new(epoch)),
++                watch: Mutex::new(Watch::default()),
++            });
++            elements.push((id, appsrc.upcast()));
++        }
++
++        let state = Arc::new(MxlInput {
++            block_id: instance_id.to_string(),
++            domain: domain.clone(),
++            delay,
++            readers,
++            main_pipeline: glib::WeakRef::new(),
++            thread_config: ctx.session_thread_config(),
++            started: AtomicBool::new(false),
++            stop: Arc::new(AtomicBool::new(false)),
++        });
++
++        info!(
++            "MXL Input {}: domain={}, video flow={:?}, audio flow={:?}, delay={} ms",
++            instance_id,
++            domain,
++            state
++                .readers
++                .iter()
++                .find(|r| r.kind == Kind::Video)
++                .map(|r| &r.flow_id),
++            state
++                .readers
++                .iter()
++                .find(|r| r.kind == Kind::Audio)
++                .map(|r| &r.flow_id),
++            delay.mseconds()
++        );
++
++        let bus_message_handler: BusMessageConnectFn =
++            Box::new(move |bus, _flow_id, _events| connect(bus, state));
++
++        Ok(BlockBuildResult {
++            elements,
++            internal_links: vec![],
++            bus_message_handler: Some(bus_message_handler),
++            pad_properties: HashMap::new(),
++        })
++    }
++}
++
++/// Called when the flow's bus is connected: find the flow's pipeline, and
++/// start the readers when it plays. The handler owns the state, so the state
++/// lives as long as the flow keeps the handler connected.
++fn connect(bus: &gst::Bus, state: Arc<MxlInput>) -> glib::SignalHandlerId {
++    if let Some(appsrc) = state.readers.iter().find_map(|r| r.appsrc.upgrade()) {
++        if let Some(pipeline) = pipeline_of(appsrc.upcast_ref()) {
++            state.main_pipeline.set(Some(&pipeline));
++        }
++    }
++    bus.connect_message(Some("state-changed"), move |_bus, msg| {
++        let gst::MessageView::StateChanged(change) = msg.view() else {
++            return;
++        };
++        if change.current() != gst::State::Playing
++            || !msg.src().is_some_and(|s| s.is::<gst::Pipeline>())
++            || state.started.load(Ordering::SeqCst)
++        {
++            return;
++        }
++        // Starting a reader sets a pipeline's state, which must not hold up
++        // the context this message is dispatched on.
++        let state = Arc::clone(&state);
++        let spawned = std::thread::Builder::new()
++            .name("mxl-input-start".to_string())
++            .spawn(move || state.start());
++        if let Err(e) = spawned {
++            tracing::error!("MXL Input: could not spawn its start thread: {}", e);
++        }
++    })
++}
++
++pub(super) fn definition() -> BlockDefinition {
++    let mut exposed_properties = common_properties("read from");
++    exposed_properties.push(ExposedProperty {
++        name: "delay_ms".to_string(),
++        label: "Delay (ms)".to_string(),
++        description: "Added to the flows' timestamps, so grains that reach the reader late still play. 0 to 10000.".to_string(),
++        property_type: PropertyType::Int,
++        default_value: Some(PropertyValue::Int(DEFAULT_DELAY_MS)),
++        mapping: PropertyMapping {
++            element_id: "_block".to_string(),
++            property_name: "delay_ms".to_string(),
++            transform: None,
++        },
++        live: false,
++        persist: None,
++        visible_when: None,
++    });
++    BlockDefinition {
++        id: "builtin.mxl_input".to_string(),
++        name: "MXL Input".to_string(),
++        description: "Reads raw video and audio from MXL flows on this host; reattaches when a writer restarts.".to_string(),
++        category: "Inputs".to_string(),
++        exposed_properties,
++        external_pads: ExternalPads {
++            inputs: vec![],
++            outputs: output_pads(StreamMode::AudioVideo),
++        },
++        built_in: true,
++        ui_metadata: Some(BlockUIMetadata {
++            icon: Some("📡".to_string()),
++            width: Some(2.0),
++            height: Some(1.5),
++            ..Default::default()
++        }),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn at(start: Instant, ms: u64) -> Instant {
++        start + Duration::from_millis(ms)
++    }
++
++    #[test]
++    fn a_reader_is_restarted_after_the_stall_and_then_every_retry() {
++        let t0 = Instant::now();
++        let mut watch = Watch::default();
++        assert_eq!(
++            judge(Duration::from_millis(2900), &watch, 10, at(t0, 0)),
++            Verdict::Fine
++        );
++        assert_eq!(judge(STALL, &watch, 10, at(t0, 0)), Verdict::Restart);
++        watch.last_restart = Some(at(t0, 0));
++        watch.lost_since = Some(at(t0, 0));
++        watch.buffers_when_lost = 10;
++        // A reader that stays silent after a restart is retried every RETRY
++        // (idle keeps counting from its last buffer).
++        assert_eq!(judge(STALL + RETRY, &watch, 10, at(t0, 500)), Verdict::Wait);
++        assert_eq!(
++            judge(STALL + RETRY, &watch, 10, at(t0, 1000)),
++            Verdict::Restart
++        );
++    }
++
++    #[test]
++    fn a_lost_reader_is_back_only_once_media_has_come() {
++        let t0 = Instant::now();
++        let watch = Watch {
++            last_restart: Some(t0),
++            lost_since: Some(t0),
++            buffers_when_lost: 10,
++            restarts: 1,
++        };
++        // Silent since the restart: still being retried, not back.
++        assert_eq!(judge(STALL, &watch, 10, at(t0, 1000)), Verdict::Restart);
++        assert_eq!(
++            judge(Duration::from_millis(40), &watch, 11, at(t0, 200)),
++            Verdict::Back
++        );
++    }
++
++    #[test]
++    fn idle_counts_from_the_last_buffer() {
++        let t0 = Instant::now();
++        let activity = Activity::new(t0);
++        activity.touch(at(t0, 1000));
++        assert_eq!(activity.idle(at(t0, 4000)), Duration::from_secs(3));
++        assert_eq!(activity.buffers.load(Ordering::Relaxed), 1);
++    }
++
++    #[test]
++    fn forwarded_samples_are_shifted_by_the_delay_and_unstamped_ones_dropped() {
++        gst::init().unwrap();
++        let pipeline = gst::Pipeline::new();
++        let appsrc = gst_app::AppSrc::builder().format(gst::Format::Time).build();
++        let appsink = gst_app::AppSink::builder().sync(false).build();
++        pipeline
++            .add_many([appsrc.upcast_ref::<gst::Element>(), appsink.upcast_ref()])
++            .unwrap();
++        appsrc.link(&appsink).unwrap();
++        pipeline.set_state(gst::State::Playing).unwrap();
++
++        let caps = gst::Caps::builder("application/x-test").build();
++        let sample = |pts: Option<gst::ClockTime>| {
++            let mut buffer = gst::Buffer::new();
++            buffer.get_mut().unwrap().set_pts(pts);
++            gst::Sample::builder().buffer(&buffer).caps(&caps).build()
++        };
++        let delay = gst::ClockTime::from_mseconds(500);
++        forward(&sample(None), &appsrc, delay);
++        forward(
++            &sample(Some(gst::ClockTime::from_seconds(2))),
++            &appsrc,
++            delay,
++        );
++
++        let got = appsink
++            .try_pull_sample(gst::ClockTime::from_seconds(5))
++            .expect("a sample");
++        pipeline.set_state(gst::State::Null).unwrap();
++        assert_eq!(
++            got.buffer().unwrap().pts(),
++            Some(gst::ClockTime::from_mseconds(2500)),
++            "the first sample through must be the stamped one, 500 ms later"
++        );
++    }
++
++    #[test]
++    fn delay_is_checked() {
++        let p = |v: PropertyValue| HashMap::from([("delay_ms".to_string(), v)]);
++        assert_eq!(delay_ms(&HashMap::new()).unwrap(), DEFAULT_DELAY_MS as u64);
++        assert_eq!(delay_ms(&p(PropertyValue::Int(40))).unwrap(), 40);
++        assert!(delay_ms(&p(PropertyValue::Int(-1))).is_err());
++        assert!(delay_ms(&p(PropertyValue::Int(10_001))).is_err());
++    }
++
++    #[test]
++    fn pads_follow_the_mode() {
++        let names = |m: StreamMode| {
++            output_pads(m)
++                .into_iter()
++                .map(|p| p.name)
++                .collect::<Vec<_>>()
++        };
++        assert_eq!(names(StreamMode::AudioVideo), ["video_out", "audio_out"]);
++        assert_eq!(names(StreamMode::Video), ["video_out"]);
++        assert_eq!(names(StreamMode::Audio), ["audio_out"]);
++    }
++
++    #[test]
++    fn property_descriptions_stay_short() {
++        for p in definition().exposed_properties {
++            assert!(
++                p.description.len() <= 150,
++                "{}: {} chars",
++                p.name,
++                p.description.len()
++            );
++        }
++    }
++}
+diff --git a/backend/src/blocks/builtin/mxl/mod.rs b/backend/src/blocks/builtin/mxl/mod.rs
+new file mode 100644
+index 00000000..9ae82286
+--- /dev/null
++++ b/backend/src/blocks/builtin/mxl/mod.rs
+@@ -0,0 +1,302 @@
++//! MXL (Media eXchange Layer) input and output blocks.
++//!
++//! MXL shares raw video and audio between processes on one host through
++//! memory: a writer puts grains into a flow in a *domain* (a directory on a
++//! tmpfs), and readers take them from there. Uses the `gst-mxl-rs` plugin
++//! (`mxlsrc`, `mxlsink`) from <https://github.com/dmf-mxl/mxl>.
++//!
++//! - `input`: MXL Input, one reader pipeline per flow, fed into the flow.
++//! - `output`: MXL Output, a writer per stream, in the flow.
++//!
++//! Both blocks are hidden from the palette when the plugin is missing, and
++//! refuse a domain that is not on the allowlist (`STROM_MXL_DOMAINS`).
++
++mod input;
++mod output;
++
++pub use input::MxlInputBuilder;
++pub use output::MxlOutputBuilder;
++
++use crate::blocks::BlockBuildError;
++use gstreamer as gst;
++use std::collections::HashMap;
++use std::path::{Path, PathBuf};
++use strom_types::block::StreamMode;
++use strom_types::{BlockDefinition, EnumValue, PropertyValue};
++use tracing::info;
++
++/// Environment variable listing the MXL domains a flow may use, separated by
++/// commas. A domain is shared memory other processes write into, so a flow
++/// may only name one the operator of the host has allowed.
++pub const DOMAINS_ENV: &str = "STROM_MXL_DOMAINS";
++
++/// The allowed domain when [`DOMAINS_ENV`] is not set.
++pub const DEFAULT_DOMAIN: &str = "/run/mxl";
++
++/// The allowed domains, from [`DOMAINS_ENV`] or [`DEFAULT_DOMAIN`].
++fn allowed_domains() -> Vec<PathBuf> {
++    parse_domain_list(std::env::var(DOMAINS_ENV).ok().as_deref())
++}
++
++fn parse_domain_list(value: Option<&str>) -> Vec<PathBuf> {
++    let list: Vec<PathBuf> = value
++        .unwrap_or(DEFAULT_DOMAIN)
++        .split(',')
++        .map(str::trim)
++        .filter(|s| !s.is_empty())
++        .map(normalize)
++        .collect();
++    if list.is_empty() {
++        vec![normalize(DEFAULT_DOMAIN)]
++    } else {
++        list
++    }
++}
++
++/// A path without trailing separators, so `/run/mxl/` and `/run/mxl` match.
++fn normalize(path: &str) -> PathBuf {
++    let trimmed = path.trim_end_matches('/');
++    PathBuf::from(if trimmed.is_empty() { "/" } else { trimmed })
++}
++
++/// Check `domain` against `allowed` and the file system.
++///
++/// It must be absolute, on the allowlist, and an existing directory: `mxlsrc`
++/// and `mxlsink` neither create a domain nor say clearly that it is missing.
++fn check_domain_in(
++    domain: &str,
++    allowed: &[PathBuf],
++    block: &str,
++) -> Result<PathBuf, BlockBuildError> {
++    if domain.trim().is_empty() {
++        return Err(BlockBuildError::InvalidProperty(format!(
++            "{}: the MXL domain is empty; set `domain` to one of {}",
++            block,
++            list(allowed)
++        )));
++    }
++    let path = normalize(domain.trim());
++    if !path.is_absolute() {
++        return Err(BlockBuildError::InvalidProperty(format!(
++            "{}: MXL domain '{}' is not an absolute path",
++            block, domain
++        )));
++    }
++    if !allowed.iter().any(|a| a == &path) {
++        return Err(BlockBuildError::InvalidProperty(format!(
++            "{}: MXL domain '{}' is not allowed on this host; allowed: {} (set {} to change)",
++            block,
++            path.display(),
++            list(allowed),
++            DOMAINS_ENV
++        )));
++    }
++    if !path.is_dir() {
++        return Err(BlockBuildError::InvalidConfiguration(format!(
++            "{}: MXL domain '{}' is not a directory on this host (is the domain volume mounted?)",
++            block,
++            path.display()
++        )));
++    }
++    Ok(path)
++}
++
++fn check_domain(domain: &str, block: &str) -> Result<PathBuf, BlockBuildError> {
++    check_domain_in(domain, &allowed_domains(), block)
++}
++
++fn list(paths: &[PathBuf]) -> String {
++    paths
++        .iter()
++        .map(|p| p.display().to_string())
++        .collect::<Vec<_>>()
++        .join(", ")
++}
++
++/// Parse an MXL flow id. MXL flow ids are UUIDs; the plugin takes any string
++/// and fails late, so a typo is caught here with the property's name.
++fn check_flow_id(value: &str, property: &str, block: &str) -> Result<String, BlockBuildError> {
++    uuid::Uuid::parse_str(value.trim())
++        .map(|u| u.hyphenated().to_string())
++        .map_err(|_| {
++            BlockBuildError::InvalidProperty(format!(
++                "{}: `{}` must be an MXL flow id (a UUID), got '{}'",
++                block, property, value
++            ))
++        })
++}
++
++/// The flow ids a block in `mode` needs, checked: (video, audio).
++fn flow_ids(
++    properties: &HashMap<String, PropertyValue>,
++    mode: StreamMode,
++    block: &str,
++) -> Result<(Option<String>, Option<String>), BlockBuildError> {
++    let video = if mode.has_video() {
++        Some(check_flow_id(
++            &string(properties, "video_flow_id"),
++            "video_flow_id",
++            block,
++        )?)
++    } else {
++        None
++    };
++    let audio = if mode.has_audio() {
++        Some(check_flow_id(
++            &string(properties, "audio_flow_id"),
++            "audio_flow_id",
++            block,
++        )?)
++    } else {
++        None
++    };
++    if let (Some(v), Some(a)) = (&video, &audio) {
++        if v == a {
++            return Err(BlockBuildError::InvalidProperty(format!(
++                "{}: the video and the audio flow need ids of their own, both are '{}'",
++                block, v
++            )));
++        }
++    }
++    Ok((video, audio))
++}
++
++fn string(properties: &HashMap<String, PropertyValue>, name: &str) -> String {
++    match properties.get(name) {
++        Some(PropertyValue::String(s)) => s.clone(),
++        _ => String::new(),
++    }
++}
++
++fn mode(properties: &HashMap<String, PropertyValue>) -> StreamMode {
++    match properties.get("mode") {
++        Some(PropertyValue::String(s)) => StreamMode::parse(s),
++        _ => StreamMode::AudioVideo,
++    }
++}
++
++fn mode_enum_values() -> Vec<EnumValue> {
++    [
++        (StreamMode::AudioVideo, "Audio + Video"),
++        (StreamMode::Video, "Video Only"),
++        (StreamMode::Audio, "Audio Only"),
++    ]
++    .into_iter()
++    .map(|(m, label)| EnumValue {
++        value: m.as_str().to_string(),
++        label: Some(label.to_string()),
++        visible_when: None,
++    })
++    .collect()
++}
++
++/// The domain a block uses: its own `domain` property, or the first allowed one.
++fn domain_property(properties: &HashMap<String, PropertyValue>) -> String {
++    let set = string(properties, "domain");
++    if set.trim().is_empty() {
++        allowed_domains()
++            .first()
++            .map(|p| p.display().to_string())
++            .unwrap_or_default()
++    } else {
++        set
++    }
++}
++
++fn domain_path(path: &Path) -> String {
++    path.display().to_string()
++}
++
++/// Whether the MXL plugin is installed (`mxlsrc` and `mxlsink`).
++fn is_mxl_available() -> bool {
++    use gst::prelude::*;
++    let registry = gst::Registry::get();
++    ["mxlsrc", "mxlsink"].iter().all(|name| {
++        registry
++            .find_feature(name, gst::ElementFactory::static_type())
++            .is_some()
++    })
++}
++
++/// Definitions of the MXL blocks, for the palette and the API. Empty when the
++/// plugin is missing; the builders stay registered so existing flows load.
++pub fn get_blocks() -> Vec<BlockDefinition> {
++    if !is_mxl_available() {
++        info!(
++            "MXL GStreamer plugin (mxlsrc, mxlsink) not available - hiding MXL blocks from palette"
++        );
++        return vec![];
++    }
++    info!("MXL GStreamer plugin detected - enabling MXL blocks");
++    vec![input::definition(), output::definition()]
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_allowlist_defaults_to_run_mxl_and_ignores_trailing_slashes() {
++        assert_eq!(parse_domain_list(None), vec![PathBuf::from("/run/mxl")]);
++        assert_eq!(
++            parse_domain_list(Some(" /run/mxl/ , /dev/shm/mxl,")),
++            vec![PathBuf::from("/run/mxl"), PathBuf::from("/dev/shm/mxl")]
++        );
++        assert_eq!(
++            parse_domain_list(Some(" , ")),
++            vec![PathBuf::from("/run/mxl")]
++        );
++    }
++
++    #[test]
++    fn a_domain_off_the_allowlist_is_refused_with_the_list() {
++        let dir = tempfile::tempdir().unwrap();
++        let allowed = vec![PathBuf::from("/run/mxl")];
++        let err = check_domain_in(dir.path().to_str().unwrap(), &allowed, "MXL Input")
++            .unwrap_err()
++            .to_string();
++        assert!(
++            err.contains("not allowed") && err.contains("/run/mxl"),
++            "{err}"
++        );
++        assert!(err.contains(DOMAINS_ENV), "{err}");
++    }
++
++    #[test]
++    fn an_allowed_domain_must_exist_and_be_absolute() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().to_path_buf();
++        let allowed = vec![path.clone(), PathBuf::from("/nonexistent/mxl-domain")];
++        let with_slash = format!("{}/", path.display());
++        assert_eq!(check_domain_in(&with_slash, &allowed, "b").unwrap(), path);
++        let missing = check_domain_in("/nonexistent/mxl-domain", &allowed, "b").unwrap_err();
++        assert!(missing.to_string().contains("not a directory"), "{missing}");
++        assert!(check_domain_in("run/mxl", &allowed, "b").is_err());
++        assert!(check_domain_in("  ", &allowed, "b").is_err());
++    }
++
++    #[test]
++    fn flow_ids_are_uuids_one_per_stream() {
++        let id_v = "5fbec3b1-1b0f-417d-9059-8b94a47197ed";
++        let id_a = "B3BB5BE7-9A4B-4BE1-8B13-C96B3D6A7A10";
++        let props = |v: &str, a: &str| {
++            HashMap::from([
++                ("video_flow_id".to_string(), PropertyValue::String(v.into())),
++                ("audio_flow_id".to_string(), PropertyValue::String(a.into())),
++            ])
++        };
++        let (v, a) = flow_ids(&props(id_v, id_a), StreamMode::AudioVideo, "b").unwrap();
++        assert_eq!(v.as_deref(), Some(id_v));
++        // Normalised to lower case, as MXL names the flow's directory.
++        assert_eq!(a.as_deref(), Some("b3bb5be7-9a4b-4be1-8b13-c96b3d6a7a10"));
++        // Only the streams of the mode are needed.
++        assert_eq!(
++            flow_ids(&props(id_v, "not-a-uuid"), StreamMode::Video, "b").unwrap(),
++            (Some(id_v.to_string()), None)
++        );
++        let bad = flow_ids(&props(id_v, "not-a-uuid"), StreamMode::AudioVideo, "b").unwrap_err();
++        assert!(bad.to_string().contains("audio_flow_id"), "{bad}");
++        let same = flow_ids(&props(id_v, id_v), StreamMode::AudioVideo, "b").unwrap_err();
++        assert!(same.to_string().contains("ids of their own"), "{same}");
++    }
++}
+diff --git a/backend/src/blocks/builtin/mxl/output.rs b/backend/src/blocks/builtin/mxl/output.rs
+new file mode 100644
+index 00000000..970da360
+--- /dev/null
++++ b/backend/src/blocks/builtin/mxl/output.rs
+@@ -0,0 +1,312 @@
++//! MXL Output: writes what arrives to MXL flows, one `mxlsink` per stream.
++//!
++//! MXL carries raw media only, so the block takes raw media only
++//! (BLOCK_GUIDELINES, "Output Block Inputs"), and adapts what arrives to what
++//! an MXL flow holds:
++//!
++//! - video: `identity` front (downloads GPU memory from the negotiated caps,
++//!   refuses encoded video with an element error, `gst::download_front`) →
++//!   `videoconvert` → `video/x-raw,format=v210` → `mxlsink`. The vision
++//!   mixer's CPU compositor can emit v210 itself (`output_format`), and the
++//!   converter then passes it through;
++//! - audio: `audioconvert` → `audioresample` → 48 kHz interleaved Float32 →
++//!   `mxlsink`, at the channel count that arrives.
++//!
++//! An MXL writer does not wait for its readers: a reader that stalls or dies
++//! loses grains from the ring, and the writer goes on. So the sink cannot hold
++//! up the flow on a reader's account, and there is no queue in front of it
++//! (BLOCK_GUIDELINES, "Sinks That Block", is about sinks that block on the
++//! network). `async=false`, as the NDI output: a flow whose upstream has no
++//! frame yet must still reach PLAYING.
++
++use super::{check_domain, domain_path, domain_property, flow_ids, mode, mode_enum_values, string};
++use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
++use crate::gst::download_front;
++use gstreamer as gst;
++use std::collections::HashMap;
++use strom_types::block::StreamMode;
++use strom_types::{block::*, element::ElementPadRef, PropertyValue, *};
++use tracing::info;
++
++/// What an MXL video flow holds.
++const VIDEO_CAPS: &str = "video/x-raw,format=v210,interlace-mode=progressive,colorimetry=bt709";
++/// What an MXL audio flow holds; the channel count is what arrives.
++const AUDIO_CAPS: &str = "audio/x-raw,format=F32LE,layout=interleaved,rate=48000";
++
++/// MXL Output block builder.
++pub struct MxlOutputBuilder;
++
++fn input_pads(mode: StreamMode) -> Vec<ExternalPad> {
++    let mut pads = Vec::new();
++    if mode.has_video() {
++        pads.push(ExternalPad {
++            label: Some("V0".to_string()),
++            name: "video_in".to_string(),
++            media_type: MediaType::Video,
++            internal_element_id: "video_input".to_string(),
++            internal_pad_name: "sink".to_string(),
++        });
++    }
++    if mode.has_audio() {
++        pads.push(ExternalPad {
++            label: Some("A0".to_string()),
++            name: "audio_in".to_string(),
++            media_type: MediaType::Audio,
++            internal_element_id: "audioconvert".to_string(),
++            internal_pad_name: "sink".to_string(),
++        });
++    }
++    pads
++}
++
++fn make(factory: &str, name: &str) -> Result<gst::Element, BlockBuildError> {
++    gst::ElementFactory::make(factory)
++        .name(name)
++        .build()
++        .map_err(|e| BlockBuildError::ElementCreation(format!("{}: {}", factory, e)))
++}
++
++fn capsfilter(name: &str, caps: &str) -> Result<gst::Element, BlockBuildError> {
++    let caps: gst::Caps = caps
++        .parse()
++        .map_err(|e| BlockBuildError::ElementCreation(format!("caps {}: {}", caps, e)))?;
++    gst::ElementFactory::make("capsfilter")
++        .name(name)
++        .property("caps", &caps)
++        .build()
++        .map_err(|e| BlockBuildError::ElementCreation(format!("capsfilter: {}", e)))
++}
++
++fn sink(
++    name: &str,
++    flow_id: &str,
++    domain: &str,
++    label: &str,
++) -> Result<gst::Element, BlockBuildError> {
++    let mut builder = gst::ElementFactory::make("mxlsink")
++        .name(name)
++        .property("flow-id", flow_id)
++        .property("domain", domain)
++        // Do not wait for a first buffer to start: an upstream with no frame
++        // yet would keep the flow from reaching PLAYING (as NDI Output, #1150).
++        .property("async", false);
++    if !label.is_empty() {
++        builder = builder.property("label", label);
++    }
++    builder.build().map_err(|e| {
++        BlockBuildError::MissingPlugin(format!("MXL Output needs mxlsink (gst-mxl-rs): {}", e))
++    })
++}
++
++impl BlockBuilder for MxlOutputBuilder {
++    fn get_external_pads(
++        &self,
++        properties: &HashMap<String, PropertyValue>,
++    ) -> Option<ExternalPads> {
++        Some(ExternalPads {
++            inputs: input_pads(mode(properties)),
++            outputs: vec![],
++        })
++    }
++
++    fn build(
++        &self,
++        instance_id: &str,
++        properties: &HashMap<String, PropertyValue>,
++        _ctx: &BlockBuildContext,
++    ) -> Result<BlockBuildResult, BlockBuildError> {
++        let mode = mode(properties);
++        let domain = domain_path(&check_domain(&domain_property(properties), "MXL Output")?);
++        let (video_flow, audio_flow) = flow_ids(properties, mode, "MXL Output")?;
++        let label = string(properties, "label");
++
++        let mut elements: Vec<(String, gst::Element)> = Vec::new();
++        let mut links = Vec::new();
++
++        if let Some(flow) = &video_flow {
++            let input_id = format!("{}:video_input", instance_id);
++            let convert_id = format!("{}:videoconvert", instance_id);
++            let caps_id = format!("{}:video_caps", instance_id);
++            let sink_id = format!("{}:video_sink", instance_id);
++            let front = download_front::convert_front(&input_id, &convert_id, "MXL Output")?;
++            links.push(front.link());
++            links.push((
++                ElementPadRef::pad(&convert_id, "src"),
++                ElementPadRef::pad(&caps_id, "sink"),
++            ));
++            links.push((
++                ElementPadRef::pad(&caps_id, "src"),
++                ElementPadRef::pad(&sink_id, "sink"),
++            ));
++            elements.push((input_id, front.front));
++            elements.push((convert_id, front.convert));
++            elements.push((caps_id.clone(), capsfilter(&caps_id, VIDEO_CAPS)?));
++            elements.push((sink_id.clone(), sink(&sink_id, flow, &domain, &label)?));
++        }
++
++        if let Some(flow) = &audio_flow {
++            let convert_id = format!("{}:audioconvert", instance_id);
++            let resample_id = format!("{}:audioresample", instance_id);
++            let caps_id = format!("{}:audio_caps", instance_id);
++            let sink_id = format!("{}:audio_sink", instance_id);
++            links.push((
++                ElementPadRef::pad(&convert_id, "src"),
++                ElementPadRef::pad(&resample_id, "sink"),
++            ));
++            links.push((
++                ElementPadRef::pad(&resample_id, "src"),
++                ElementPadRef::pad(&caps_id, "sink"),
++            ));
++            links.push((
++                ElementPadRef::pad(&caps_id, "src"),
++                ElementPadRef::pad(&sink_id, "sink"),
++            ));
++            elements.push((convert_id.clone(), make("audioconvert", &convert_id)?));
++            elements.push((resample_id.clone(), make("audioresample", &resample_id)?));
++            elements.push((caps_id.clone(), capsfilter(&caps_id, AUDIO_CAPS)?));
++            elements.push((sink_id.clone(), sink(&sink_id, flow, &domain, &label)?));
++        }
++
++        info!(
++            "MXL Output {}: domain={}, video flow={:?}, audio flow={:?}",
++            instance_id, domain, video_flow, audio_flow
++        );
++
++        Ok(BlockBuildResult {
++            elements,
++            internal_links: links,
++            bus_message_handler: None,
++            pad_properties: HashMap::new(),
++        })
++    }
++}
++
++fn property(
++    name: &str,
++    label: &str,
++    description: &str,
++    property_type: PropertyType,
++    default: PropertyValue,
++) -> ExposedProperty {
++    ExposedProperty {
++        name: name.to_string(),
++        label: label.to_string(),
++        description: description.to_string(),
++        property_type,
++        default_value: Some(default),
++        mapping: PropertyMapping {
++            element_id: "_block".to_string(),
++            property_name: name.to_string(),
++            transform: None,
++        },
++        live: false,
++        persist: None,
++        visible_when: None,
++    }
++}
++
++pub(super) fn common_properties(direction: &str) -> Vec<ExposedProperty> {
++    vec![
++        property(
++            "domain",
++            "MXL Domain",
++            &format!(
++                "Domain directory to {}. Must be allowed on the host ({}); empty = the first allowed.",
++                direction,
++                super::DOMAINS_ENV
++            ),
++            PropertyType::String,
++            PropertyValue::String(String::new()),
++        ),
++        property(
++            "mode",
++            "Mode",
++            "Audio and video, video only, or audio only",
++            PropertyType::Enum {
++                values: mode_enum_values(),
++            },
++            PropertyValue::String(StreamMode::AudioVideo.as_str().to_string()),
++        ),
++        property(
++            "video_flow_id",
++            "Video Flow ID",
++            "MXL flow id (UUID) of the video flow",
++            PropertyType::String,
++            PropertyValue::String(String::new()),
++        ),
++        property(
++            "audio_flow_id",
++            "Audio Flow ID",
++            "MXL flow id (UUID) of the audio flow",
++            PropertyType::String,
++            PropertyValue::String(String::new()),
++        ),
++    ]
++}
++
++pub(super) fn definition() -> BlockDefinition {
++    let mut exposed_properties = common_properties("write to");
++    exposed_properties.push(property(
++        "label",
++        "Label",
++        "Label written into the flows' definitions, for readers to show. Empty = the plugin's default.",
++        PropertyType::String,
++        PropertyValue::String(String::new()),
++    ));
++    BlockDefinition {
++        id: "builtin.mxl_output".to_string(),
++        name: "MXL Output".to_string(),
++        description:
++            "Writes raw video (v210) and audio (Float32, 48 kHz) to MXL flows on this host."
++                .to_string(),
++        category: "Outputs".to_string(),
++        exposed_properties,
++        external_pads: ExternalPads {
++            inputs: input_pads(StreamMode::AudioVideo),
++            outputs: vec![],
++        },
++        built_in: true,
++        ui_metadata: Some(BlockUIMetadata {
++            icon: Some("📤".to_string()),
++            width: Some(2.0),
++            height: Some(1.5),
++            ..Default::default()
++        }),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn pads_follow_the_mode() {
++        let pads = |m: &str| {
++            MxlOutputBuilder
++                .get_external_pads(&HashMap::from([(
++                    "mode".to_string(),
++                    PropertyValue::String(m.to_string()),
++                )]))
++                .unwrap()
++                .inputs
++                .into_iter()
++                .map(|p| p.name)
++                .collect::<Vec<_>>()
++        };
++        assert_eq!(pads("audio_video"), ["video_in", "audio_in"]);
++        assert_eq!(pads("video"), ["video_in"]);
++        assert_eq!(pads("audio"), ["audio_in"]);
++    }
++
++    #[test]
++    fn property_descriptions_stay_short() {
++        for p in definition().exposed_properties {
++            assert!(
++                p.description.len() <= 150,
++                "{}: {} chars",
++                p.name,
++                p.description.len()
++            );
++        }
++    }
++}
+diff --git a/backend/tests/it/internal_pipeline_thread_priority_test.rs b/backend/tests/it/internal_pipeline_thread_priority_test.rs
+index 50b15b43..46a3d543 100644
+--- a/backend/tests/it/internal_pipeline_thread_priority_test.rs
++++ b/backend/tests/it/internal_pipeline_thread_priority_test.rs
+@@ -525,3 +525,66 @@ async fn whip_output_session_pipeline_threads_join_the_flow() {
+     }
+     on_blocking_thread(whip_output_registers_its_session_threads).await;
+ }
++
++// --- MXL Input --------------------------------------------------------------
++
++const MXL_INPUT: &str = "mxlin";
++
++/// MXL Input reads each flow in a pipeline of its own (`mxl-input-*`), which a
++/// watchdog restarts when the writer goes away. A writer is running so the
++/// reader has grains to stream.
++fn mxl_input_registers_its_reader_threads() {
++    run_glib_main_loop();
++    let flow_id = uuid::Uuid::new_v4().to_string();
++    let writer = gst::parse::launch(&format!(
++        "videotestsrc is-live=true ! video/x-raw,format=v210,width=320,height=180,framerate=25/1 \
++         ! mxlsink domain=/run/mxl flow-id={}",
++        flow_id
++    ))
++    .expect("MXL writer pipeline");
++    writer.set_state(gst::State::Playing).expect("writer plays");
++
++    let mut flow = Flow::new("internal_thread_priority_mxl_input");
++    flow.elements.push(element(
++        "sink",
++        "fakesink",
++        &[("async", PropertyValue::Bool(false))],
++    ));
++    flow.blocks.push(strom_types::BlockInstance {
++        id: MXL_INPUT.to_string(),
++        block_definition_id: "builtin.mxl_input".to_string(),
++        name: None,
++        properties: HashMap::from([
++            (
++                "mode".to_string(),
++                PropertyValue::String("video".to_string()),
++            ),
++            ("video_flow_id".to_string(), PropertyValue::String(flow_id)),
++        ]),
++        position: strom_types::block::Position { x: 0.0, y: 0.0 },
++        runtime_data: None,
++        computed_external_pads: None,
++    });
++    flow.links.push(Link {
++        from: format!("{}:video_out", MXL_INPUT),
++        to: "sink:sink".to_string(),
++    });
++
++    let run = run_through_manager(flow, MXL_INPUT);
++    writer.set_state(gst::State::Null).unwrap();
++    run.assert();
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn mxl_input_reader_pipeline_threads_join_the_flow() {
++    // Needs the MXL plugin and its default domain, which CI does not have.
++    if !common::plugins_available(&["mxlsrc", "mxlsink", "videotestsrc", "appsink", "fakesink"]) {
++        return;
++    }
++    if !std::path::Path::new("/run/mxl").is_dir()
++        && !common::require_or_skip(&["the MXL domain /run/mxl"])
++    {
++        return;
++    }
++    on_blocking_thread(mxl_input_registers_its_reader_threads).await;
++}
+diff --git a/backend/tests/it/main.rs b/backend/tests/it/main.rs
+index 10f8c1ae..3480cfe2 100644
+--- a/backend/tests/it/main.rs
++++ b/backend/tests/it/main.rs
+@@ -68,6 +68,7 @@ pub mod mpegtssrt_input_audio_pid_order_test;
+ pub mod mpegtssrt_input_dual_audio_test;
+ pub mod mpegtssrt_input_program_change_test;
+ pub mod mpegtssrt_streamheader_test;
++pub mod mxl_blocks_test;
+ pub mod openapi_test;
+ pub mod output_refusal_test;
+ pub mod pipeline_lifecycle_test;
+diff --git a/backend/tests/it/mxl_blocks_test.rs b/backend/tests/it/mxl_blocks_test.rs
+new file mode 100644
+index 00000000..6a01109b
+--- /dev/null
++++ b/backend/tests/it/mxl_blocks_test.rs
+@@ -0,0 +1,508 @@
++//! MXL Input and MXL Output, built through their real builders, against the
++//! real `mxlsrc` / `mxlsink` (gst-mxl-rs).
++//!
++//! The plugin is not in Strom's CI images, so these tests skip there (or fail
++//! under `STROM_REQUIRE_GST_PLUGINS`). They also need the default MXL domain,
++//! `/run/mxl`, to exist: a test cannot set `STROM_MXL_DOMAINS` without changing
++//! the environment of every other test in this process.
++//!
++//! - MXL Output adapts what arrives to what a flow holds (v210, Float32 48 kHz),
++//!   refuses encoded video, and does not hold up the flow when a reader stalls.
++//! - MXL Input reads a flow on the flow's clock, and reattaches when the writer
++//!   goes away and comes back: a plain `mxlsrc` waits for ever on a flow whose
++//!   writer died, and does not pick up the next writer.
++
++use crate::common;
++
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use gstreamer as gst;
++use gstreamer::prelude::*;
++use gstreamer_app as gst_app;
++use strom::blocks::builtin::mxl::{MxlInputBuilder, MxlOutputBuilder};
++use strom::blocks::{BlockBuildResult, BlockBuilder};
++use strom::events::EventBroadcaster;
++use strom_types::PropertyValue;
++
++const DOMAIN: &str = "/run/mxl";
++
++/// The plugin and the default domain, or skip.
++fn mxl_available(extra: &[&str]) -> bool {
++    let mut required = vec![
++        "mxlsrc",
++        "mxlsink",
++        "appsink",
++        "videotestsrc",
++        "audiotestsrc",
++    ];
++    required.extend_from_slice(extra);
++    if !common::plugins_available(&required) {
++        return false;
++    }
++    if !std::path::Path::new(DOMAIN).is_dir() {
++        return common::require_or_skip(&["the MXL domain /run/mxl"]);
++    }
++    true
++}
++
++fn flow_id() -> String {
++    uuid::Uuid::new_v4().to_string()
++}
++
++fn props(pairs: &[(&str, &str)]) -> HashMap<String, PropertyValue> {
++    pairs
++        .iter()
++        .map(|(k, v)| (k.to_string(), PropertyValue::String(v.to_string())))
++        .collect()
++}
++
++fn launch(description: &str) -> gst::Pipeline {
++    gst::parse::launch(description)
++        .unwrap_or_else(|e| panic!("{}: {}", description, e))
++        .downcast::<gst::Pipeline>()
++        .unwrap()
++}
++
++/// A reader of `flow` outside any block: `mxlsrc ! appsink`.
++fn reader(flow: &str, kind: &str) -> (gst::Pipeline, gst_app::AppSink) {
++    let p = launch(&format!(
++        "mxlsrc domain={} {}-flow-id={} ! appsink name=out sync=false",
++        DOMAIN, kind, flow
++    ));
++    let sink = p
++        .by_name("out")
++        .unwrap()
++        .downcast::<gst_app::AppSink>()
++        .unwrap();
++    p.set_state(gst::State::Playing).unwrap();
++    (p, sink)
++}
++
++/// A live v210 writer of `flow`, outside any block.
++fn video_writer(flow: &str) -> gst::Pipeline {
++    let p = launch(&format!(
++        "videotestsrc is-live=true pattern=bar ! video/x-raw,format=v210,width=320,height=180,framerate=25/1 \
++         ! mxlsink domain={} flow-id={}",
++        DOMAIN, flow
++    ));
++    p.set_state(gst::State::Playing).unwrap();
++    p
++}
++
++fn pull(sink: &gst_app::AppSink, n: usize, within: Duration) -> Vec<gst::Sample> {
++    let deadline = Instant::now() + within;
++    let mut got = Vec::new();
++    while got.len() < n && Instant::now() < deadline {
++        if let Some(s) = sink.try_pull_sample(gst::ClockTime::from_mseconds(200)) {
++            got.push(s);
++        }
++    }
++    got
++}
++
++fn caps_field(sample: &gst::Sample, field: &str) -> String {
++    let s = sample.caps().unwrap().structure(0).unwrap();
++    s.value(field)
++        .map(|v| v.serialize().map(|g| g.to_string()).unwrap_or_default())
++        .unwrap_or_default()
++}
++
++/// The block's output pipeline: `source ! <block's pad element>`.
++fn output_flow(source: &str, built: &BlockBuildResult, pad_element: &str) -> gst::Pipeline {
++    let pipeline = gst::Pipeline::new();
++    let by_id = common::block::install(&pipeline, built);
++    let src = gst::parse::bin_from_description(source, true).expect("source bin");
++    pipeline.add(&src).unwrap();
++    src.link(by_id.get(pad_element).expect("pad element"))
++        .expect("link source to block");
++    pipeline
++}
++
++// --- MXL Output -------------------------------------------------------------
++
++#[test]
++fn mxl_output_converts_video_to_v210_for_a_reader() {
++    if !mxl_available(&[]) {
++        return;
++    }
++    let ctx = common::block::context();
++    let flow = flow_id();
++    let built = MxlOutputBuilder
++        .build(
++            "out",
++            &props(&[("mode", "video"), ("video_flow_id", &flow)]),
++            &ctx,
++        )
++        .expect("MXL Output builds");
++    // RGBA, as a mixer's GPU path hands over once downloaded: the block must
++    // convert it, the plugin takes v210 only.
++    let pipeline = output_flow(
++        "videotestsrc is-live=true ! capsfilter caps=\"video/x-raw,format=RGBA,width=320,height=180,framerate=25/1\"",
++        &built,
++        "out:video_input",
++    );
++    pipeline.set_state(gst::State::Playing).unwrap();
++    std::thread::sleep(Duration::from_millis(300));
++    let (rp, sink) = reader(&flow, "video");
++    let got = pull(&sink, 10, Duration::from_secs(10));
++    rp.set_state(gst::State::Null).unwrap();
++    let error = pipeline
++        .bus()
++        .unwrap()
++        .pop_filtered(&[gst::MessageType::Error])
++        .map(|m| format!("{:?}", m));
++    pipeline.set_state(gst::State::Null).unwrap();
++
++    assert!(error.is_none(), "the flow failed: {:?}", error);
++    assert_eq!(
++        got.len(),
++        10,
++        "a reader of the block's flow got {} frames",
++        got.len()
++    );
++    assert_eq!(caps_field(&got[0], "format"), "v210");
++    assert_eq!(caps_field(&got[0], "width"), "320");
++}
++
++/// The vision mixer's CPU path sends v210 with `colorimetry=bt601` first and
++/// `bt709` (plus interlace and chroma-site fields) a moment later. `mxlsink`
++/// puts the colorimetry into the flow definition and refuses any change after
++/// the writer exists, which stopped the whole flow with not-negotiated.
++#[test]
++fn mxl_output_absorbs_a_colorimetry_change_upstream() {
++    if !mxl_available(&[]) {
++        return;
++    }
++    let ctx = common::block::context();
++    let flow = flow_id();
++    let built = MxlOutputBuilder
++        .build(
++            "out",
++            &props(&[("mode", "video"), ("video_flow_id", &flow)]),
++            &ctx,
++        )
++        .expect("MXL Output builds");
++    let source = gst::parse::bin_from_description(
++        "videotestsrc is-live=true ! capsfilter name=cf caps=\"video/x-raw,format=v210,width=320,height=180,framerate=25/1,colorimetry=bt601\"",
++        true,
++    )
++    .expect("source bin");
++    let cf = source.by_name("cf").expect("capsfilter");
++    let pipeline = gst::Pipeline::new();
++    let by_id = common::block::install(&pipeline, &built);
++    pipeline.add(&source).unwrap();
++    source
++        .link(by_id.get("out:video_input").expect("pad element"))
++        .expect("link source to block");
++    pipeline.set_state(gst::State::Playing).unwrap();
++    std::thread::sleep(Duration::from_millis(500));
++    let changed: gst::Caps =
++        "video/x-raw,format=v210,width=320,height=180,framerate=25/1,colorimetry=bt709,interlace-mode=progressive,chroma-site=mpeg2"
++            .parse()
++            .unwrap();
++    cf.set_property("caps", &changed);
++    std::thread::sleep(Duration::from_millis(500));
++    let (rp, sink) = reader(&flow, "video");
++    let got = pull(&sink, 10, Duration::from_secs(10));
++    rp.set_state(gst::State::Null).unwrap();
++    let error = pipeline
++        .bus()
++        .unwrap()
++        .pop_filtered(&[gst::MessageType::Error])
++        .map(|m| format!("{:?}", m));
++    pipeline.set_state(gst::State::Null).unwrap();
++
++    assert!(error.is_none(), "the flow failed: {:?}", error);
++    assert_eq!(got.len(), 10, "a reader got {} frames", got.len());
++}
++
++#[test]
++fn mxl_output_converts_audio_to_float32_48k() {
++    if !mxl_available(&[]) {
++        return;
++    }
++    let ctx = common::block::context();
++    let flow = flow_id();
++    let built = MxlOutputBuilder
++        .build(
++            "out",
++            &props(&[("mode", "audio"), ("audio_flow_id", &flow)]),
++            &ctx,
++        )
++        .expect("MXL Output builds");
++    let pipeline = output_flow(
++        "audiotestsrc is-live=true ! capsfilter caps=\"audio/x-raw,format=S16LE,rate=44100,channels=2\"",
++        &built,
++        "out:audioconvert",
++    );
++    pipeline.set_state(gst::State::Playing).unwrap();
++    std::thread::sleep(Duration::from_millis(300));
++    let (rp, sink) = reader(&flow, "audio");
++    let got = pull(&sink, 5, Duration::from_secs(10));
++    rp.set_state(gst::State::Null).unwrap();
++    pipeline.set_state(gst::State::Null).unwrap();
++
++    assert_eq!(
++        got.len(),
++        5,
++        "a reader of the block's flow got {} buffers",
++        got.len()
++    );
++    assert_eq!(caps_field(&got[0], "format"), "F32LE");
++    assert_eq!(caps_field(&got[0], "rate"), "48000");
++    assert_eq!(caps_field(&got[0], "channels"), "2");
++}
++
++/// Encoded video is refused, at the link (the front answers a link check with
++/// what its converter takes, raw only) or, for caps that only arrive at run
++/// time, with an element error that names the block. Either way no H.264
++/// reaches the sink.
++#[test]
++fn mxl_output_refuses_encoded_video() {
++    if !mxl_available(&["x264enc", "h264parse"]) {
++        return;
++    }
++    let ctx = common::block::context();
++    let flow = flow_id();
++    let built = MxlOutputBuilder
++        .build(
++            "out",
++            &props(&[("mode", "video"), ("video_flow_id", &flow)]),
++            &ctx,
++        )
++        .expect("MXL Output builds");
++    let pipeline = gst::Pipeline::new();
++    let by_id = common::block::install(&pipeline, &built);
++    let src = gst::parse::bin_from_description(
++        "videotestsrc is-live=true ! capsfilter caps=\"video/x-raw,width=320,height=180,framerate=25/1\" \
++         ! x264enc tune=zerolatency ! h264parse",
++        true,
++    )
++    .expect("source bin");
++    pipeline.add(&src).unwrap();
++    if src.link(by_id.get("out:video_input").unwrap()).is_err() {
++        return; // refused at the link
++    }
++    let _ = pipeline.set_state(gst::State::Playing);
++    let error = common::bus::first_error(&pipeline.bus().unwrap(), Duration::from_secs(10));
++    pipeline.set_state(gst::State::Null).unwrap();
++    let error = error.expect("encoded video into MXL Output must fail the flow");
++    assert!(
++        format!("{:?}", error).contains("MXL Output"),
++        "the error must name the block: {:?}",
++        error
++    );
++}
++
++/// A reader that stops reading must not hold up the flow: the source keeps its
++/// rate on another branch of the same tee.
++#[test]
++fn mxl_output_keeps_the_flow_running_when_a_reader_stalls() {
++    if !mxl_available(&["tee"]) {
++        return;
++    }
++    let ctx = common::block::context();
++    let flow = flow_id();
++    let built = MxlOutputBuilder
++        .build(
++            "out",
++            &props(&[("mode", "video"), ("video_flow_id", &flow)]),
++            &ctx,
++        )
++        .expect("MXL Output builds");
++    let pipeline = gst::Pipeline::new();
++    let by_id = common::block::install(&pipeline, &built);
++    let src = gst::parse::bin_from_description(
++        "videotestsrc is-live=true ! video/x-raw,format=v210,width=320,height=180,framerate=25/1 ! tee name=t",
++        false,
++    )
++    .unwrap();
++    pipeline.add(&src).unwrap();
++    let tee = src.by_name("t").unwrap();
++    let counter = gst::ElementFactory::make("fakesink")
++        .property("sync", true)
++        .property("signal-handoffs", true)
++        .build()
++        .unwrap();
++    let counted = Arc::new(AtomicU64::new(0));
++    let c = Arc::clone(&counted);
++    counter.connect("handoff", false, move |_| {
++        c.fetch_add(1, Ordering::Relaxed);
++        None
++    });
++    pipeline.add(&counter).unwrap();
++    tee.link(by_id.get("out:video_input").unwrap()).unwrap();
++    tee.link(&counter).unwrap();
++    pipeline.set_state(gst::State::Playing).unwrap();
++    std::thread::sleep(Duration::from_millis(500));
++
++    // A reader that takes one frame and then never pulls again.
++    let stalled = launch(&format!(
++        "mxlsrc domain={} video-flow-id={} ! appsink sync=false max-buffers=1 drop=false",
++        DOMAIN, flow
++    ));
++    stalled.set_state(gst::State::Playing).unwrap();
++    let before = counted.load(Ordering::Relaxed);
++    std::thread::sleep(Duration::from_secs(3));
++    let after = counted.load(Ordering::Relaxed);
++    stalled.set_state(gst::State::Null).unwrap();
++    pipeline.set_state(gst::State::Null).unwrap();
++
++    // 25 fps for 3 s is 75 frames.
++    assert!(
++        after - before >= 65,
++        "the flow delivered {} frames in 3 s with a stalled reader, expected about 75",
++        after - before
++    );
++}
++
++// --- MXL Input --------------------------------------------------------------
++
++/// The block in a flow pipeline, its video output into an appsink, with its
++/// bus handler connected and a GLib main loop dispatching the flow's bus, as
++/// the pipeline manager does.
++struct InputRig {
++    pipeline: gst::Pipeline,
++    sink: gst_app::AppSink,
++    main_loop: gst::glib::MainLoop,
++}
++
++impl InputRig {
++    fn new(flow: &str, delay_ms: i64) -> Self {
++        // MXL_TEST_LOG=strom=debug shows the block's watchdog at work.
++        if let Ok(filter) = std::env::var("MXL_TEST_LOG") {
++            let _ = tracing_subscriber::fmt()
++                .with_env_filter(filter)
++                .with_test_writer()
++                .try_init();
++        }
++        let ctx = common::block::context();
++        let mut p = props(&[("mode", "video"), ("video_flow_id", flow)]);
++        p.insert("delay_ms".to_string(), PropertyValue::Int(delay_ms));
++        let built = MxlInputBuilder
++            .build("in", &p, &ctx)
++            .expect("MXL Input builds");
++        let pipeline = gst::Pipeline::new();
++        let by_id = common::block::install(&pipeline, &built);
++        // Not async, as Strom's outputs (#1150): the readers start once the
++        // flow plays, so a sink waiting for a preroll would hold it in PAUSED.
++        let sink = gst_app::AppSink::builder()
++            .sync(false)
++            .async_(false)
++            .build();
++        pipeline.add(&sink).unwrap();
++        by_id.get("in:video_src").unwrap().link(&sink).unwrap();
++
++        // The default context, as Strom dispatches a flow's bus; one loop per
++        // rig runs it (a second loop on the same context waits its turn).
++        let main_loop = gst::glib::MainLoop::new(None, false);
++        let bus = pipeline.bus().unwrap();
++        bus.add_signal_watch();
++        let handler = built
++            .bus_message_handler
++            .expect("MXL Input has a bus handler");
++        handler(
++            &bus,
++            strom_types::FlowId::new_v4(),
++            EventBroadcaster::with_capacity(4),
++        );
++        let ml = main_loop.clone();
++        std::thread::spawn(move || ml.run());
++
++        pipeline.set_state(gst::State::Playing).unwrap();
++        InputRig {
++            pipeline,
++            sink,
++            main_loop,
++        }
++    }
++
++    fn running_time(&self) -> gst::ClockTime {
++        let clock = self.pipeline.clock().unwrap();
++        clock.time() - self.pipeline.base_time().unwrap()
++    }
++}
++
++impl Drop for InputRig {
++    fn drop(&mut self) {
++        let _ = self.pipeline.set_state(gst::State::Null);
++        if let Some(bus) = self.pipeline.bus() {
++            bus.remove_signal_watch();
++        }
++        self.main_loop.quit();
++    }
++}
++
++#[test]
++fn mxl_input_reads_a_flow_on_the_flows_clock() {
++    if !mxl_available(&[]) {
++        return;
++    }
++    let flow = flow_id();
++    let writer = video_writer(&flow);
++    std::thread::sleep(Duration::from_millis(300));
++    let rig = InputRig::new(&flow, 500);
++    let got = pull(&rig.sink, 25, Duration::from_secs(10));
++    let now = rig.running_time();
++    writer.set_state(gst::State::Null).unwrap();
++
++    assert_eq!(got.len(), 25, "the block delivered {} frames", got.len());
++    assert_eq!(caps_field(&got[0], "format"), "v210");
++    // The grain's time on the flow's clock, plus the delay: ahead of the flow's
++    // running time by at most the delay, and not behind it by more than the
++    // lag of a reader on an idle host.
++    let pts = got.last().unwrap().buffer().unwrap().pts().unwrap();
++    let ahead_ms = pts.nseconds() as i64 / 1_000_000 - now.nseconds() as i64 / 1_000_000;
++    assert!(
++        (-200..=520).contains(&ahead_ms),
++        "the last frame's PTS is {} ms ahead of the flow's running time; expected up to the 500 ms delay",
++        ahead_ms
++    );
++}
++
++/// The block's watchdog guard: with a plain `mxlsrc`, frames never come back
++/// after the writer is replaced.
++#[test]
++fn mxl_input_reattaches_when_the_writer_comes_back() {
++    if !mxl_available(&[]) {
++        return;
++    }
++    let flow = flow_id();
++    let first = video_writer(&flow);
++    std::thread::sleep(Duration::from_millis(300));
++    let rig = InputRig::new(&flow, 100);
++    assert_eq!(
++        pull(&rig.sink, 10, Duration::from_secs(10)).len(),
++        10,
++        "no frames from the first writer"
++    );
++
++    first.set_state(gst::State::Null).unwrap();
++    drop(first);
++    // Drain what was in flight, then nothing must come while there is no writer.
++    std::thread::sleep(Duration::from_millis(500));
++    while rig.sink.try_pull_sample(gst::ClockTime::ZERO).is_some() {}
++    std::thread::sleep(Duration::from_secs(4));
++    let during = pull(&rig.sink, 1, Duration::from_millis(200)).len();
++
++    let second = video_writer(&flow);
++    let started = Instant::now();
++    let back = pull(&rig.sink, 10, Duration::from_secs(10));
++    let took = started.elapsed();
++    second.set_state(gst::State::Null).unwrap();
++
++    assert_eq!(during, 0, "frames arrived while the flow had no writer");
++    assert_eq!(
++        back.len(),
++        10,
++        "the block delivered {} frames in 10 s after the writer came back: it did not reattach",
++        back.len()
++    );
++    eprintln!(
++        "MXL Input: frames back {:.2} s after the new writer started",
++        took.as_secs_f64()
++    );
++}
+diff --git a/docs/UPSTREAM_NOTES.md b/docs/UPSTREAM_NOTES.md
+index 1af1f099..3c82daa8 100644
+--- a/docs/UPSTREAM_NOTES.md
++++ b/docs/UPSTREAM_NOTES.md
+@@ -408,3 +408,38 @@ workaround can go once we move past that version.
+   (`srt_uri_key_without_value_test`).
+ - **Upstream:** not searched.
+ - **Found in:** #1257 (capabilities review).
++
++## MXL
++
++### `mxlsrc`: a reader does not pick up a writer that takes the flow id again
++- **Seen on:** gst-mxl-rs from MXL v1.1.0 (`8f3f109`), GStreamer 1.28.2 (Ubuntu 26.04) and 1.24
++  (Ubuntu 24.04), readers and writers in separate containers sharing a tmpfs domain.
++- **Symptom:** measured. A writer is killed while a reader is attached to its flow, and a new
++  writer then publishes under the same flow id. The attached reader neither errors nor ends: it
++  got 72 and 77 of 200 frames in two runs (the frames before the kill) and was still waiting
++  40 s later. A reader started after the new writer gets frames at once. A reader started
++  before its flow exists waits and starts when the flow appears; that case needs nothing.
++- **Repro:** `gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,format=v210,width=320,height=180,framerate=25/1 ! mxlsink domain=/run/mxl flow-id=<id>`
++  in one shell, `gst-launch-1.0 mxlsrc domain=/run/mxl video-flow-id=<id> ! fakesink silent=false -v`
++  in another; kill the first with SIGKILL and start it again.
++- **Hint:** a guess, not read in the source: the reader keeps the ring of the flow it opened, and
++  the new writer's grains go to a ring it has not opened.
++- **Tests:** `mxl_blocks_test::mxl_input_reattaches_when_the_writer_comes_back` (MXL Input's
++  watchdog restarts the reader; the test fails without it).
++- **Upstream:** not searched. Not reported.
++- **Found in:** the MXL Input block work.
++
++### `mxlsrc`: holds its lock while it pushes caps, which can deadlock a pipeline
++- **Seen on:** gst-mxl-rs from MXL v1.1.0 and MXL main `21944b2` (2026-11-26), GStreamer 1.24.
++  Not reproduced in a Strom flow.
++- **Symptom:** measured outside Strom, with gdb, in a pipeline whose input pads stay blocked until
++  it plays: the reader thread waited in a downstream query while pushing its caps, and the
++  state-change thread waited for the reader's lock (the latency query on the way to PLAYING).
++  The pipeline never reached PLAYING.
++- **Hint:** `set_flow_caps` in `rust/gst-mxl-rs/src/mxlsrc/imp.rs` reads the flow description
++  under the element's locks and pushes the caps without releasing them first. A patch that
++  releases them before the push fixed it; it still applies to MXL main.
++- **Tests:** none in Strom. MXL Input keeps each reader in a pipeline of its own, so a reader's
++  state changes never hold up the flow's.
++- **Upstream:** not reported.
++- **Found in:** the MXL Input block work.
+-- 
+2.43.0
+
