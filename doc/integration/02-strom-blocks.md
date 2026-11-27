@@ -1,14 +1,16 @@
 # OpenLive / Strom integration: the Strom MXL blocks (work step 2)
 
-Done on 2026-11-26. Step 2 of the plan in
+Done on 2026-11-26; audio in the real flow and the full suite on 2026-11-27. Step 2 of the plan in
 [project-status.md](../../project-status.md#after-step-5-openlive-and-strom-integration-one-host): the Strom blocks `builtin.mxl_input`
 and `builtin.mxl_output`, tested in Strom's own suite and in a real Strom flow with Nandi's image as the cameras and the programme reader.
 Pins as in [00-readiness-check.md](00-readiness-check.md); the image as in [01-strom-image.md](01-strom-image.md).
 
-**Result:** a Strom flow `2 × MXL Input → vision mixer → MXL Output` runs on the CPU and on the GPU compositor, from both programme
-inputs, and a camera whose writer is killed and restarted is reported lost and back while the programme keeps running. 8 of 8 integration
-tests and 13 of 13 unit tests of the blocks pass; the full Strom suite passed before the last change (467 of 468; the one failure,
-`whep_output_starts_and_follows_a_size_change_av1`, also fails on pristine upstream: no AV1 codec in the image).
+**Result:** a Strom flow `2 × MXL Input → vision mixer and audio mixer → MXL Output` carries video and audio on the CPU and on the GPU
+compositor, from both programme inputs, and a camera whose writer is killed and restarted is reported lost and back while the programme keeps
+running. The blocks' 10 integration tests and 13 unit tests pass. In the full Strom suite 1890 tests pass, 2 fail and 11 are ignored:
+`whep_output_starts_and_follows_a_size_change_av1` also fails on pristine upstream (no AV1 codec in the image), and the WHIP timing test
+`watchdog_detects_inactivity_within_one_poll_of_the_timeout` failed once in the loaded run and passed 5 of 5 times alone (no WHIP code is
+changed by the patch).
 
 ## Where the code is
 
@@ -23,7 +25,7 @@ pin, applies the patches, builds Strom's own image, then adds MXL (`strom-mxl:0d
 |---|---|---|
 | Properties | `domain`, `mode` (video / audio / both), `video_flow_id`, `audio_flow_id`, `delay_ms` (default 500) | the same, and `label` |
 | Pads | `video_out`, `audio_out` | `video_in`, `audio_in` |
-| Inside | one reader pipeline per stream (`mxlsrc ! appsink`) feeding an `appsrc` in the flow | video: download front → `videoconvert` → v210 (BT.709, progressive) → `mxlsink`; audio: `audioconvert` → `audioresample` → F32LE 48 kHz → `mxlsink` |
+| Inside | one reader pipeline per stream (`mxlsrc ! appsink`) feeding an `appsrc` in the flow | video: download front → `videoconvert` → v210 (BT.709, progressive) → `mxlsink`; audio: `audioconvert` → `audioresample` → F32LE 48 kHz (stereo first) → `mxlsink` |
 
 - **Domain allowlist.** A flow may only name a domain listed in `STROM_MXL_DOMAINS` (default `/run/mxl`), and it must exist. Flow ids must be
   lower-case UUIDs, one per stream. Both blocks are hidden from the palette when the plugin is missing.
@@ -43,25 +45,47 @@ refusal travels back upstream and stops the flow. Strom's CPU compositor sends v
 change and fails when the pin is reverted (checked). A change of size or frame rate is still refused by the sink, and cannot be absorbed
 without a new flow; that remains true for the block.
 
+## Found with audio: a stereo mix was written as mono
+
+The audio mixer's buses pin their sample rate only, so they take the channel count that downstream lists first, and `mxlsink` lists one caps
+structure per channel count, **mono first**. The programme went out with one channel and nothing was logged. Fix: the output's audio caps
+list stereo first and then any count, so a mixer produces stereo while a mono or 6-channel source stays as it is. Tests:
+`mxl_output_keeps_a_stereo_mix_stereo` (fails without the fix) and `mxl_output_keeps_the_channel_count_of_a_source`. The mixer is unchanged;
+the behaviour is noted in Strom's `docs/UPSTREAM_NOTES.md`.
+
+## Found with audio: the image took the domain away from Nandi
+
+Docker gives an empty volume the owner and mode of the image's directory at the mount point. The image created `/run/mxl` as `root:root`
+0755, so a Strom container that mounted the domain while it was still empty left writers running as another user (Nandi: uid 1000) with
+`Permission denied`. The image no longer creates the directory ([docker/strom-mxl/Dockerfile](../../docker/strom-mxl/Dockerfile)); checked:
+mounting it leaves the volume's mode alone. This is very likely why the camera writers sometimes died on 2026-11-26: it depends on which
+container mounts the empty volume first.
+
 ## The flow check
 
-[tests/manual/mxl/strom-flow.sh](../../tests/manual/mxl/strom-flow.sh) `[cpu|gpu] [0|1]`: two Nandi camera writers (red and blue, 1280×720,
-25 fps, v210), a Strom container with the flow created through its API, and a Nandi reader on the programme. It checks 50 frames of
-1280×720 v210, the programme colour, the loss and return of camera A, and `ERROR` lines in Strom's log.
+[tests/manual/mxl/strom-flow.sh](../../tests/manual/mxl/strom-flow.sh) `[cpu|gpu] [0|1]`: two Nandi camera writers (1280×720, 25 fps, v210,
+and 48 kHz Float32 stereo: camera A red with 440 Hz on the left at -12 dBFS, camera B blue with 1000 Hz on the right at -6 dBFS), a Strom
+container with the flow created through its API, and a Nandi reader on the programme. It checks 50 frames of 1280×720 v210, the programme
+colour, 3 s of programme audio (both tones, each on its channel at its level, and every sample continuing its sine), the loss and return of
+camera A with the audio during and after it, and `ERROR` lines in Strom's log.
 
 | Run | Result | Strom CPU while running |
 |---|---|---|
-| cpu, PGM 0 (red) / PGM 1 (blue) | all checks pass | 330–390 % |
-| cpu, `output_format` empty (auto) | all checks pass | 290 % |
-| gpu, PGM 0 / PGM 1 | all checks pass | 41–47 % |
+| cpu, PGM 0 (red) / PGM 1 (blue) | all checks pass | 400–435 % |
+| gpu, PGM 0 / PGM 1 | all checks pass | 84–86 % |
 
-CPU figures are one `docker stats` sample on this host (RTX 5060 Ti), not a benchmark. The GPU path downloads and converts to v210 in the
-output block, as the readiness check expected.
+Audio levels were exactly -12.04 and -6.02 dBFS with no break in any run; with camera A gone its channel was silent and camera B's tone
+unbroken. A run with `output_format` empty (auto) was done on 2026-11-26 with video only. CPU figures are one `docker stats` sample on this
+host (RTX 5060 Ti), not a benchmark. The GPU path downloads and converts to v210 in the output block, as the readiness check expected.
+
+## Running Strom's tests on this host
+
+Limit them. Without limits, `cargo test --package strom --features efp` ran 26 linkers at once on 28 threads and filled 16 GB of RAM and the
+swap. `CARGO_BUILD_JOBS=4`, `RUST_TEST_THREADS=4` and `docker run --memory=6g --memory-swap=6g` are enough; with the default test threads
+the integration binary alone reached 6 GB.
 
 ## Open
 
-- **Camera containers not running.** Twice, a run started right after a heavy job (the image build, a cargo run) found both camera
-  containers not running, with no log output, and failed; repeated alone it passed. The script now reports it. Cause not found.
 - Not checked: whether a Strom pipeline can hit the `mxlsrc` lock deadlock that patch 010 fixes. The patch is in the image.
-- Not done: audio in a real flow (the tests cover the blocks' audio conversion only), and flows with more than two cameras.
+- Not done: flows with more than two cameras, a check of audio against video timing (A/V sync), and long runs.
 - Next: step 3, OpenLive and Studio (MXL source and output types).

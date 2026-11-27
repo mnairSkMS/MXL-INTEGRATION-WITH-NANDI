@@ -1,4 +1,4 @@
-From 43668c5f7aa881017d9286d1fcb628ff3bee10aa Mon Sep 17 00:00:00 2001
+From 46e5a8a09218ed8b3913147263e6857fb7cdd646 Mon Sep 17 00:00:00 2001
 From: mnairSkMS <309693688+mnairSkMS@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 12:17:52 +0530
 Subject: [PATCH] feat(mxl): MXL Input and MXL Output blocks
@@ -20,27 +20,33 @@ refused (download_front), video converted to v210, audio to 48 kHz
 interleaved Float32. An MXL writer does not wait for its readers, so a
 stalled reader cannot hold up the flow.
 
+mxlsink lists one audio caps structure per channel count, mono first, and
+the audio mixer's buses take their channel count from downstream. The
+output therefore asks for stereo first and accepts any count, so a mix is
+not silently written as mono.
+
 Domains must be on an allowlist (STROM_MXL_DOMAINS, default /run/mxl) and
 exist; flow ids must be UUIDs.
 
 Tests: unit tests for the allowlist, flow ids, watchdog decisions and the
 timestamp shift; integration tests against the real plugin (skip without
-it): v210 and Float32 conversion, encoded video refused, a stalled reader
+it): v210 and Float32 conversion, a colorimetry change absorbed, a stereo
+mix kept stereo and other channel counts kept, encoded video refused, a stalled reader
 does not slow the flow, the input reads on the flow's clock, and the input
 reattaches after a writer restart (fails with the watchdog disabled); the
 internal pipeline thread priority guard covers MXL Input.
 
-Upstream notes: two mxlsrc findings.
+Upstream notes: two mxlsrc findings and the mixer's channel count.
 ---
  backend/src/blocks/builtin/mod.rs             |   6 +
  backend/src/blocks/builtin/mxl/input.rs       | 806 ++++++++++++++++++
  backend/src/blocks/builtin/mxl/mod.rs         | 302 +++++++
- backend/src/blocks/builtin/mxl/output.rs      | 312 +++++++
+ backend/src/blocks/builtin/mxl/output.rs      | 318 +++++++
  .../internal_pipeline_thread_priority_test.rs |  63 ++
  backend/tests/it/main.rs                      |   1 +
- backend/tests/it/mxl_blocks_test.rs           | 508 +++++++++++
- docs/UPSTREAM_NOTES.md                        |  35 +
- 8 files changed, 2033 insertions(+)
+ backend/tests/it/mxl_blocks_test.rs           | 567 ++++++++++++
+ docs/UPSTREAM_NOTES.md                        |  48 ++
+ 8 files changed, 2111 insertions(+)
  create mode 100644 backend/src/blocks/builtin/mxl/input.rs
  create mode 100644 backend/src/blocks/builtin/mxl/mod.rs
  create mode 100644 backend/src/blocks/builtin/mxl/output.rs
@@ -1199,10 +1205,10 @@ index 00000000..9ae82286
 +}
 diff --git a/backend/src/blocks/builtin/mxl/output.rs b/backend/src/blocks/builtin/mxl/output.rs
 new file mode 100644
-index 00000000..970da360
+index 00000000..fcbdd31a
 --- /dev/null
 +++ b/backend/src/blocks/builtin/mxl/output.rs
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,318 @@
 +//! MXL Output: writes what arrives to MXL flows, one `mxlsink` per stream.
 +//!
 +//! MXL carries raw media only, so the block takes raw media only
@@ -1215,7 +1221,8 @@ index 00000000..970da360
 +//!   mixer's CPU compositor can emit v210 itself (`output_format`), and the
 +//!   converter then passes it through;
 +//! - audio: `audioconvert` → `audioresample` → 48 kHz interleaved Float32 →
-+//!   `mxlsink`, at the channel count that arrives.
++//!   `mxlsink`, at the channel count that arrives; stereo when upstream can
++//!   produce any count.
 +//!
 +//! An MXL writer does not wait for its readers: a reader that stalls or dies
 +//! loses grains from the ring, and the writer goes on. So the sink cannot hold
@@ -1235,8 +1242,13 @@ index 00000000..970da360
 +
 +/// What an MXL video flow holds.
 +const VIDEO_CAPS: &str = "video/x-raw,format=v210,interlace-mode=progressive,colorimetry=bt709";
-+/// What an MXL audio flow holds; the channel count is what arrives.
-+const AUDIO_CAPS: &str = "audio/x-raw,format=F32LE,layout=interleaved,rate=48000";
++/// What an MXL audio flow holds, stereo first. The channel count is what
++/// arrives; the order only decides for an upstream that can produce any count,
++/// such as the audio mixer. `mxlsink` offers one structure per channel count,
++/// mono first, so without this a stereo mix was written as mono.
++const AUDIO_CAPS: &str =
++    "audio/x-raw,format=F32LE,layout=interleaved,rate=48000,channels=2,channel-mask=(bitmask)0x3; \
++     audio/x-raw,format=F32LE,layout=interleaved,rate=48000";
 +
 +/// MXL Output block builder.
 +pub struct MxlOutputBuilder;
@@ -1600,10 +1612,10 @@ index 10f8c1ae..3480cfe2 100644
  pub mod pipeline_lifecycle_test;
 diff --git a/backend/tests/it/mxl_blocks_test.rs b/backend/tests/it/mxl_blocks_test.rs
 new file mode 100644
-index 00000000..6a01109b
+index 00000000..9108826a
 --- /dev/null
 +++ b/backend/tests/it/mxl_blocks_test.rs
-@@ -0,0 +1,508 @@
+@@ -0,0 +1,567 @@
 +//! MXL Input and MXL Output, built through their real builders, against the
 +//! real `mxlsrc` / `mxlsink` (gst-mxl-rs).
 +//!
@@ -1862,6 +1874,65 @@ index 00000000..6a01109b
 +    assert_eq!(caps_field(&got[0], "channels"), "2");
 +}
 +
++/// Build an audio-only MXL Output behind `source` and return the channel count
++/// a reader sees.
++fn audio_channels_written(source: &str) -> String {
++    let ctx = common::block::context();
++    let flow = flow_id();
++    let built = MxlOutputBuilder
++        .build(
++            "out",
++            &props(&[("mode", "audio"), ("audio_flow_id", &flow)]),
++            &ctx,
++        )
++        .expect("MXL Output builds");
++    let pipeline = output_flow(source, &built, "out:audioconvert");
++    pipeline.set_state(gst::State::Playing).unwrap();
++    std::thread::sleep(Duration::from_millis(500));
++    let (rp, sink) = reader(&flow, "audio");
++    let got = pull(&sink, 1, Duration::from_secs(10));
++    rp.set_state(gst::State::Null).unwrap();
++    let error = pipeline
++        .bus()
++        .unwrap()
++        .pop_filtered(&[gst::MessageType::Error])
++        .map(|m| format!("{:?}", m));
++    pipeline.set_state(gst::State::Null).unwrap();
++    assert!(error.is_none(), "the flow failed: {:?}", error);
++    assert_eq!(got.len(), 1, "a reader of the block's flow got nothing");
++    caps_field(&got[0], "channels")
++}
++
++/// An `audiomixer` pinned to a rate, as the audio mixer block's buses are,
++/// takes its channel count from what is downstream. `mxlsink` offers one structure per channel
++/// count, mono first, so a stereo mix was written to the flow as mono.
++#[test]
++fn mxl_output_keeps_a_stereo_mix_stereo() {
++    if !mxl_available(&["audiomixer"]) {
++        return;
++    }
++    let channels = audio_channels_written(
++        "audiotestsrc is-live=true ! capsfilter caps=\"audio/x-raw,format=F32LE,rate=48000,channels=2,channel-mask=(bitmask)0x3\" \
++         ! audiomixer force-live=true ! capsfilter caps=\"audio/x-raw,rate=48000\"",
++    );
++    assert_eq!(channels, "2");
++}
++
++/// Asking for stereo first must not mix up or down a source with another count.
++#[test]
++fn mxl_output_keeps_the_channel_count_of_a_source() {
++    if !mxl_available(&[]) {
++        return;
++    }
++    for (channels, mask) in [("1", "0x1"), ("6", "0x3f")] {
++        let written = audio_channels_written(&format!(
++            "audiotestsrc is-live=true ! capsfilter caps=\"audio/x-raw,format=F32LE,rate=48000,channels={},channel-mask=(bitmask){}\"",
++            channels, mask
++        ));
++        assert_eq!(written, channels);
++    }
++}
++
 +/// Encoded video is refused, at the link (the front answers a link check with
 +/// what its converter takes, raw only) or, for caps that only arrive at run
 +/// time, with an element error that names the block. Either way no H.264
@@ -2113,10 +2184,10 @@ index 00000000..6a01109b
 +    );
 +}
 diff --git a/docs/UPSTREAM_NOTES.md b/docs/UPSTREAM_NOTES.md
-index 1af1f099..3c82daa8 100644
+index 1af1f099..c11af3ca 100644
 --- a/docs/UPSTREAM_NOTES.md
 +++ b/docs/UPSTREAM_NOTES.md
-@@ -408,3 +408,38 @@ workaround can go once we move past that version.
+@@ -408,3 +408,51 @@ workaround can go once we move past that version.
    (`srt_uri_key_without_value_test`).
  - **Upstream:** not searched.
  - **Found in:** #1257 (capabilities review).
@@ -2155,6 +2226,19 @@ index 1af1f099..3c82daa8 100644
 +  state changes never hold up the flow's.
 +- **Upstream:** not reported.
 +- **Found in:** the MXL Input block work.
++
++### The audio mixer's buses take their channel count from what is downstream
++- **Seen on:** Strom `0df2e4b` (v0.8.4), GStreamer 1.28.2, `mxlsink` from MXL v1.1.0.
++- **Symptom:** measured. With the stereo mixer's `main_out` into MXL Output, the main bus
++  negotiated mono from `main_comp` on, the flow was written with one channel, and nothing was
++  logged. Each channel strip before the bus carried two.
++- **Why:** the capsfilter after each bus mixer pins the rate only, so `audiomixer` takes the
++  channel count that downstream lists first, and `mxlsink`'s pad template lists one structure per
++  count, mono first. A guess, not tried: any consumer that lists mono first would do the same.
++- **Tests:** `mxl_blocks_test::mxl_output_keeps_a_stereo_mix_stereo` (MXL Output asks for stereo
++  first; the test fails without that). Nothing was changed in the mixer.
++- **Upstream:** not searched. Not reported.
++- **Found in:** the MXL Output block work.
 -- 
 2.43.0
 

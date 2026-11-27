@@ -81,7 +81,9 @@ RUN pluginsDir=/usr/lib/x86_64-linux-gnu/gstreamer-1.0 && \
     ldconfig && \
     echo "gst-mxl-rs built against:" && cat /opt/mxl-plugins/BUILT-AGAINST && \
     echo "runtime:" && dpkg-query -W -f='${Package} ${Version}\n' libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 && \
-    gst-inspect-1.0 mxlsrc > /dev/null && gst-inspect-1.0 mxlsink > /dev/null && \
-    mkdir -p /run/mxl
+    gst-inspect-1.0 mxlsrc > /dev/null && gst-inspect-1.0 mxlsink > /dev/null
 
 # The MXL domain: mount the same tmpfs volume as the Nandi containers at /run/mxl (see docker-compose.yml).
+# Do not create /run/mxl here. Docker gives an empty volume the owner and mode of the image's directory at the
+# mount point, so a root:root 0755 /run/mxl takes the domain away from writers that run as another user
+# (Nandi runs as uid 1000).
