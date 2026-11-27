@@ -1,0 +1,1677 @@
+From 522a1efbcd055deb2e3e4b83fb9c8933b0103b0d Mon Sep 17 00:00:00 2001
+From: mnairSkMS <309693688+mnairSkMS@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 11:55:09 +0530
+Subject: [PATCH] feat(mxl): MXL sources and outputs
+
+MXL (Media eXchange Layer) shares raw video and audio between processes on
+one host. An `mxl` source and an `mxl` output type name the flows; the flow
+generator wires Strom's builtin.mxl_input into both mixers and the raw
+programme into builtin.mxl_output. A source with only picture or only sound
+gets black or silence for the other.
+
+Activating a production that uses MXL on a Strom without the blocks is
+refused with 422, naming them.
+
+An optional flow registry (MXL_FLOW_REGISTRY_URL) gives flow discovery
+(GET /api/v1/mxl/flows) and health: whether each source's and output's flows
+have a writer. See docs/specs/mxl.md.
+---
+ .env.example                             |   3 +
+ README.md                                |   1 +
+ docs/openapi.yaml                        | 116 ++++++++++++-
+ docs/specs/mxl.md                        |  60 +++++++
+ src/__tests__/flow-generator-mxl.test.ts | 151 +++++++++++++++++
+ src/__tests__/mxl-routes.test.ts         | 200 +++++++++++++++++++++++
+ src/__tests__/mxl.test.ts                | 104 ++++++++++++
+ src/config.ts                            |  18 ++
+ src/db/types.ts                          |  24 ++-
+ src/lib/flow-generator.ts                | 105 +++++++++++-
+ src/lib/mxl.ts                           | 158 ++++++++++++++++++
+ src/routes/mxl.ts                        |  23 +++
+ src/routes/outputs.ts                    |  83 +++++++++-
+ src/routes/productions.ts                |   9 +
+ src/routes/sources.ts                    |  60 ++++++-
+ src/server.ts                            |   2 +
+ src/services/mxl-activation.ts           |  47 ++++++
+ src/services/mxl-registry.ts             |  20 +++
+ 18 files changed, 1164 insertions(+), 20 deletions(-)
+ create mode 100644 docs/specs/mxl.md
+ create mode 100644 src/__tests__/flow-generator-mxl.test.ts
+ create mode 100644 src/__tests__/mxl-routes.test.ts
+ create mode 100644 src/__tests__/mxl.test.ts
+ create mode 100644 src/lib/mxl.ts
+ create mode 100644 src/routes/mxl.ts
+ create mode 100644 src/services/mxl-activation.ts
+ create mode 100644 src/services/mxl-registry.ts
+
+diff --git a/.env.example b/.env.example
+index 2a54717..a3ab85b 100644
+--- a/.env.example
++++ b/.env.example
+@@ -17,6 +17,9 @@ STROM_URL=http://localhost:8080
+ # production. When unset, STROM_URL is used.
+ # STROM_PUBLIC_URL=https://strom.example.com
+ 
++# Optional MXL flow registry (GET <url>/mxl/flows), see docs/specs/mxl.md.
++# MXL_FLOW_REGISTRY_URL=http://localhost:8000
++
+ # Optional public hostname on which Strom's SRT listener ports are reachable from
+ # external SRT callers. Used to build the read-only `connect` dial-in address on
+ # mpegtssrt/efpsrt outputs. When unset, derived from the STROM_URL hostname.
+diff --git a/README.md b/README.md
+index cc26ab0..4a7c94a 100644
+--- a/README.md
++++ b/README.md
+@@ -117,6 +117,7 @@ and fill in the values:
+ | `TRUSTED_HOSTS` | Comma-separated allow-list of hostnames permitted when building request-derived WHIP URLs (used only when `PUBLIC_BASE_URL` is unset). A request whose derived host is not on this list is rejected rather than persisted | _(empty)_ |
+ | `STROM_URL` | Base URL of the Strom pipeline engine | `http://localhost:7000` |
+ | `STROM_PUBLIC_URL` | Base URL browsers use to reach Strom, when it differs from `STROM_URL` (e.g. Open Live reaches Strom in-cluster, browsers through a public ingress). Used for the WHEP URLs on an active production (`whepEndpoint`, `pgmWhepEndpoint`, `whepOutputUrls`); `/api/v1/whep-proxy` maps targets under it back to `STROM_URL` | _(empty — `STROM_URL`)_ |
++| `MXL_FLOW_REGISTRY_URL` | Base URL of an MXL flow registry (`GET <url>/mxl/flows`), used for flow discovery and for the health of `mxl` sources and outputs. See [docs/specs/mxl.md](docs/specs/mxl.md) | _(empty — no discovery, health unknown)_ |
+ | `SRT_PUBLIC_HOST` | Public hostname on which the shared Strom instance's SRT listener ports are reachable from external SRT callers. Used to build the read-only `connect` dial-in address surfaced on `mpegtssrt`/`efpsrt` outputs (`GET /api/v1/outputs`). When unset, the host is derived from the `STROM_URL` hostname; if that is loopback/private the `connect.uri` is returned as `null` with a `reason` rather than a misleading address. Set this when the SRT port is published on a different public host than the HTTP API (e.g. NATed / shared-GPU topologies) | _(empty — derived from `STROM_URL`)_ |
+ | `STROM_AUTH_TOKEN` | Token for authenticating against Strom. See [Strom authentication](#strom-authentication) below. `STROM_TOKEN` is accepted as a legacy fallback | _(empty — not needed for local Strom)_ |
+ | `STROM_AUTH_MODE` | How `STROM_AUTH_TOKEN` is used: `osc` exchanges an OSC Personal Access Token for a short-lived SAT (OSC-hosted Strom); `direct` sends the token as a Bearer key (self-hosted / non-OSC Strom) | `osc` |
+diff --git a/docs/openapi.yaml b/docs/openapi.yaml
+index 1d40383..195057b 100644
+--- a/docs/openapi.yaml
++++ b/docs/openapi.yaml
+@@ -60,9 +60,45 @@ components:
+           type: [string, 'null']
+           format: date-time
+ 
++    MxlFlows:
++      type: object
++      description: >-
++        The MXL flows (docs/specs/mxl.md) an `mxl` output writes. At least one
++        of `videoFlowId` and `audioFlowId` is required, and they must differ.
++      properties:
++        videoFlowId:
++          type: string
++          format: uuid
++        audioFlowId:
++          type: string
++          format: uuid
++        domain:
++          type: string
++          description: Absolute path of the MXL domain on the Strom host; absent means Strom's default.
++
++    MxlSourceSettings:
++      description: The MXL flows an `mxl` source reads.
++      allOf:
++        - $ref: '#/components/schemas/MxlFlows'
++        - type: object
++          properties:
++            delayMs:
++              type: integer
++              minimum: 0
++              maximum: 10000
++              description: Added to the flows' timestamps so late grains still play; absent means Strom's default.
++
++    MxlHealth:
++      type: string
++      enum: [healthy, down, unknown]
++      description: >-
++        Read-only, from the flow registry: `healthy` when every named flow has a
++        writer, `down` when one is missing or unwritten, `unknown` when that
++        cannot be told (including when no registry is configured).
++
+     StreamType:
+       type: string
+-      enum: [srt, efp, whip, html, clip]
++      enum: [srt, efp, whip, html, clip, mxl]
+       description: >-
+         Source stream kind. `clip` (epic #206) is a cue-then-play file/story
+         source whose typed `ClipReference` is stored serialized in the source's
+@@ -154,9 +190,9 @@ components:
+ 
+     OutputType:
+       type: string
+-      enum: [mpegtssrt, efpsrt, whep, recording]
++      enum: [mpegtssrt, efpsrt, whep, recording, mxl]
+       description: >
+-        Output kind. 'recording' records the programme with Strom's builtin
++        Output kind. 'mxl' writes the raw programme to MXL flows (docs/specs/mxl.md). 'recording' records the programme with Strom's builtin
+         recorder to Strom's media path. The segments are uploaded on deactivate to
+         a storage connection named by `connectionId`, or to the MinIO/S3 store
+         when MinIO/S3 is configured, and listed by the /recordings endpoints.
+@@ -232,6 +268,10 @@ components:
+           $ref: '#/components/schemas/SrtConnect'
+         streamType:
+           $ref: '#/components/schemas/StreamType'
++        mxl:
++          $ref: '#/components/schemas/MxlSourceSettings'
++        health:
++          $ref: '#/components/schemas/MxlHealth'
+         status:
+           $ref: '#/components/schemas/SourceStatus'
+         liveCamera:
+@@ -287,8 +327,12 @@ components:
+           minLength: 1
+         address:
+           type: string
++          description: Empty for an `mxl` source.
+         streamType:
+           $ref: '#/components/schemas/StreamType'
++        mxl:
++          description: Required for an `mxl` source, rejected otherwise.
++          $ref: '#/components/schemas/MxlSourceSettings'
+         status:
+           $ref: '#/components/schemas/SourceStatus'
+           default: inactive
+@@ -318,6 +362,9 @@ components:
+           type: string
+         streamType:
+           $ref: '#/components/schemas/StreamType'
++        mxl:
++          description: Replaces the stored flows as a whole; applies at the next activation.
++          $ref: '#/components/schemas/MxlSourceSettings'
+         status:
+           $ref: '#/components/schemas/SourceStatus'
+         liveCamera:
+@@ -386,6 +433,8 @@ components:
+           type: string
+         outputType:
+           $ref: '#/components/schemas/OutputType'
++        mxl:
++          $ref: '#/components/schemas/MxlFlows'
+         url:
+           type: string
+           description: >-
+@@ -621,6 +670,9 @@ components:
+           minLength: 1
+         outputType:
+           $ref: '#/components/schemas/OutputType'
++        mxl:
++          description: Required for an `mxl` output, rejected otherwise. A flow another `mxl` output writes is a 409.
++          $ref: '#/components/schemas/MxlFlows'
+         url:
+           type: string
+ 
+@@ -630,6 +682,9 @@ components:
+         name:
+           type: string
+           minLength: 1
++        mxl:
++          description: Replaces the stored flows as a whole. 409 while the output is on air.
++          $ref: '#/components/schemas/MxlFlows'
+         url:
+           type: string
+ 
+@@ -1847,7 +1902,7 @@ paths:
+           required: false
+           schema:
+             type: string
+-            enum: [srt, efp, whip, html, clip]
++            enum: [srt, efp, whip, html, clip, mxl]
+           description: >-
+             Only return sources of this stream type. `streamType=clip` lists the
+             available clips a controller can Cue into a clip slot (OL-19).
+@@ -2641,6 +2696,59 @@ paths:
+           description: Not found
+         '409':
+           description: Already active
++        '422':
++          description: The production uses MXL and this Strom lacks the MXL blocks
++
++  /api/v1/mxl/flows:
++    get:
++      summary: List MXL flows
++      description: >-
++        The flow registry's listing, for choosing the flows of an `mxl` source or
++        output. `configured: false` when `MXL_FLOW_REGISTRY_URL` is unset.
++      operationId: listMxlFlows
++      tags: [Sources]
++      responses:
++        '200':
++          description: The listing
++          content:
++            application/json:
++              schema:
++                type: object
++                required: [configured, available, flows]
++                properties:
++                  configured:
++                    type: boolean
++                  available:
++                    type: boolean
++                    description: Whether the registry could read the domain.
++                  domain:
++                    type: string
++                  error:
++                    type: [string, 'null']
++                  flows:
++                    type: array
++                    items:
++                      type: object
++                      required: [id]
++                      properties:
++                        id:
++                          type: string
++                        label:
++                          type: [string, 'null']
++                        format:
++                          type: [string, 'null']
++                        width:
++                          type: [integer, 'null']
++                        height:
++                          type: [integer, 'null']
++                        rate:
++                          type: [string, 'null']
++                        channels:
++                          type: [integer, 'null']
++                        writerActive:
++                          type: [boolean, 'null']
++        '502':
++          description: The registry could not be read
+ 
+   /api/v1/productions/{id}/deactivate:
+     parameters:
+diff --git a/docs/specs/mxl.md b/docs/specs/mxl.md
+new file mode 100644
+index 0000000..ee04b16
+--- /dev/null
++++ b/docs/specs/mxl.md
+@@ -0,0 +1,60 @@
++# MXL sources and outputs
++
++[MXL](https://github.com/dmf-mxl/mxl) (Media eXchange Layer) shares raw video and audio between processes on one host
++through a *domain*, a directory on a tmpfs. A camera application writes flows into the domain, Strom mixes them, and
++writes the programme back as flows that an encoder or another application reads. Open Live never touches the media; the
++media never leaves the host and never reaches the browser.
++
++## Requirements
++
++- A Strom with the `builtin.mxl_input` and `builtin.mxl_output` blocks and the `gst-mxl-rs` plugin. Strom v0.8.4 does not
++  ship them. Activating a production that uses MXL on a Strom without them is refused with **422**, naming the missing
++  block.
++- The writers, Strom and the readers share one domain on one host.
++
++## Sources
++
++`streamType: 'mxl'`, an empty `address`, and:
++
++```json
++{ "mxl": { "videoFlowId": "<uuid>", "audioFlowId": "<uuid>", "domain": "/run/mxl", "delayMs": 200 } }
++```
++
++At least one flow id is required; ids are stored lower-case. `domain` and `delayMs` are optional and left to Strom when
++unset. The mixers expect picture and sound from every input, so a source with only one of the two gets black or silence
++for the other.
++
++Selecting an audio stream, input recording and commentator preview are not available for `mxl` sources.
++
++## Outputs
++
++`outputType: 'mxl'` with `mxl: { videoFlowId?, audioFlowId?, domain? }`. The video flow carries the raw programme
++(`pgm_out`) and the audio flow the main mix (`main_out`); there is no encoder. The flow ids are chosen by the operator.
++A flow takes one writer: a second `mxl` output naming the same id is refused (409), and an output on air cannot change
++its flows.
++
++A change of programme resolution or frame rate needs a new activation: the writer cannot change a flow's format.
++
++## Flow registry
++
++`MXL_FLOW_REGISTRY_URL` (optional) points at a service answering `GET <url>/mxl/flows`:
++
++```json
++{ "domain": "/run/mxl", "available": true,
++  "flows": [ { "id": "<uuid>", "format": "video", "width": 1280, "height": 720, "rate": "25",
++               "label": "…", "writerActive": true } ] }
++```
++
++Only `domain`, `available`, `flows[].id` and, for health, `flows[].writerActive` are needed. The registry must answer
++`writerActive: null` when it cannot tell: a registry that looks for writers in `/proc/locks` sees only processes in its
++own PID namespace, and would otherwise report a writer in another container as gone.
++
++- `GET /api/v1/mxl/flows` passes the listing on (`configured: false` without a registry, 502 when it cannot be read).
++- `health` on an `mxl` source, and `status` of an `mxl` output whose production is live, are `healthy`, `down` or
++  `unknown` from the listing. Without a registry a source reads `unknown` and an output keeps the flow-level status.
++- Health is read on request. The WebSocket `PRODUCTION_STATUS` event stays flow-level.
++
++## What Strom does when a writer stops
++
++The MXL Input block logs the loss, shows nothing new on that input and picks the flow up again when a writer returns.
++Open Live takes no action of its own.
+diff --git a/src/__tests__/flow-generator-mxl.test.ts b/src/__tests__/flow-generator-mxl.test.ts
+new file mode 100644
+index 0000000..3ae1132
+--- /dev/null
++++ b/src/__tests__/flow-generator-mxl.test.ts
+@@ -0,0 +1,151 @@
++/**
++ * Flow generation for MXL sources and outputs (`docs/specs/mxl.md`): the blocks
++ * and links of an MXL camera into both mixers and of the programme out of them,
++ * filling for a source with only picture or only sound, and the refusal on a
++ * Strom without the blocks.
++ *
++ * Strom client and CouchDB are mocked — no real services required.
++ */
++
++import { describe, it, expect, vi, beforeEach } from 'vitest';
++
++const sourceDocs = vi.hoisted(() => new Map<string, Record<string, unknown>>());
++
++vi.mock('../db/index.js', () => ({
++  getSourcesDb: () => ({
++    get: vi.fn().mockImplementation(async (id: string) => {
++      const doc = sourceDocs.get(id);
++      if (!doc) throw Object.assign(new Error('missing'), { statusCode: 404 });
++      return { ...doc };
++    }),
++  }),
++  getGraphicsDb: () => ({ get: vi.fn().mockRejectedValue(new Error('not found')) }),
++}));
++
++const CAM_V = '11111111-0000-4000-8000-00000000000a';
++const CAM_A = '11111111-0000-4000-8000-00000000001a';
++const PGM_V = '11111111-0000-4000-8000-0000000000f0';
++const PGM_A = '11111111-0000-4000-8000-0000000000f1';
++
++type Block = { id: string; block_definition_id: string; name: string; properties: Record<string, unknown> };
++type Link = { from: string; to: string };
++type Flow = { blocks: Block[]; elements: Array<{ id: string; element_type: string; properties: Record<string, unknown> }>; links: Link[] };
++
++function makeStromClient(blockIds: string[] = ['builtin.mxl_input', 'builtin.mxl_output']) {
++  const captured: Flow[] = [];
++  return {
++    blocks: { list: vi.fn().mockResolvedValue({ blocks: blockIds.map((id) => ({ id })) }) },
++    flows: {
++      create: vi.fn().mockImplementation((flow: Flow) => {
++        captured.push(flow);
++        return Promise.resolve({ flow: { id: 'flow-test-123' } });
++      }),
++      start: vi.fn().mockResolvedValue({}),
++      delete: vi.fn().mockResolvedValue({}),
++    },
++    captured,
++  };
++}
++
++function mxlSource(id: string, mxl: Record<string, unknown>, name = id) {
++  sourceDocs.set(id, { _id: id, type: 'source', name, streamType: 'mxl', address: '', mxl });
++}
++
++function makeProduction(sourceIds: string[]) {
++  return {
++    _id: 'prod-test-only', _rev: '1-abc', type: 'production', name: 'Test Production', status: 'inactive',
++    sources: sourceIds.map((sourceId, i) => ({ sourceId, mixerInput: `video_in_${i}` })),
++    graphicAssignments: [], values: {},
++    pipeline: { stromConfig: null, status: 'stopped' }, graphics: [], macros: [], tally: { pgm: null, pvw: null },
++    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
++  };
++}
++
++const mxlOutput = {
++  _id: 'output-0000-pgm', type: 'output' as const, name: 'MXL PGM', outputType: 'mxl' as const,
++  mxl: { videoFlowId: PGM_V, audioFlowId: PGM_A }, createdAt: '', updatedAt: '',
++};
++
++async function activate(strom: ReturnType<typeof makeStromClient>, sourceIds: string[], outputs: unknown[] = []) {
++  const { activateStromFlow } = await import('../lib/flow-generator.js');
++  return activateStromFlow(makeProduction(sourceIds) as never, strom as never, undefined, outputs as never);
++}
++
++const byDef = (flow: Flow, def: string) => flow.blocks.filter((b) => b.block_definition_id === def);
++const intoPad = (flow: Flow, to: string) => flow.links.filter((l) => l.to === to).map((l) => l.from);
++const outOfPad = (flow: Flow, from: string) => flow.links.filter((l) => l.from === from).map((l) => l.to);
++
++describe('activateStromFlow — MXL', () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++    sourceDocs.clear();
++  });
++
++  it('reads an MXL camera into both mixers and writes the raw programme', async () => {
++    mxlSource('src-cam', { videoFlowId: CAM_V, audioFlowId: CAM_A, delayMs: 200 }, 'Cam A');
++    const strom = makeStromClient();
++    const result = await activate(strom, ['src-cam'], [mxlOutput]);
++    const flow = strom.captured[0]!;
++
++    const [input] = byDef(flow, 'builtin.mxl_input');
++    expect(input!.properties).toEqual({ mode: 'audio_video', video_flow_id: CAM_V, audio_flow_id: CAM_A, delay_ms: 200 });
++    const [output] = byDef(flow, 'builtin.mxl_output');
++    expect(output!.properties).toEqual({ mode: 'audio_video', video_flow_id: PGM_V, audio_flow_id: PGM_A, label: 'MXL PGM' });
++
++    // picture: input -> offset -> vision mixer
++    const videoOffset = result.sourceOffsetBlockIds['video_in_0']!;
++    expect(outOfPad(flow, `${input!.id}:video_out`)).toEqual([`${videoOffset}:in`]);
++    expect(outOfPad(flow, `${videoOffset}:out`)).toEqual([`${result.mixerBlockId}:video_in_0`]);
++    // sound: input -> offset -> audio mixer channel 1
++    const audioOffset = result.sourceAudioOffsetBlockIds['video_in_0']!;
++    expect(outOfPad(flow, `${input!.id}:audio_out`)).toEqual([`${audioOffset}:in`]);
++    expect(outOfPad(flow, `${audioOffset}:out`)).toContain(`${result.audioMixerBlockId}:input_1`);
++    // programme: the mixers' raw outputs, no encoder in between
++    expect(intoPad(flow, `${output!.id}:video_in`)).toEqual([`${result.mixerBlockId}:pgm_out`]);
++    expect(intoPad(flow, `${output!.id}:audio_in`)).toEqual([`${result.audioMixerBlockId}:main_out`]);
++  });
++
++  it('fills black for a sound-only source and silence for a picture-only one', async () => {
++    mxlSource('src-a-only', { audioFlowId: CAM_A });
++    mxlSource('src-v-only', { videoFlowId: CAM_V });
++    const strom = makeStromClient();
++    const result = await activate(strom, ['src-a-only', 'src-v-only']);
++    const flow = strom.captured[0]!;
++    const [audioOnly, videoOnly] = byDef(flow, 'builtin.mxl_input');
++
++    expect(audioOnly!.properties['mode']).toBe('audio');
++    expect(outOfPad(flow, `${audioOnly!.id}:video_out`)).toEqual([]);
++    const black = flow.elements.find((e) => e.element_type === 'videotestsrc' && e.properties['pattern'] === 'black');
++    expect(black).toBeDefined();
++    const [format] = outOfPad(flow, `${black!.id}:src`);
++    expect(outOfPad(flow, `${format!.split(':')[0]}:video_out`)).toEqual([`${result.sourceOffsetBlockIds['video_in_0']}:in`]);
++
++    expect(videoOnly!.properties['mode']).toBe('video');
++    expect(outOfPad(flow, `${videoOnly!.id}:audio_out`)).toEqual([]);
++    const silence = flow.elements.find((e) => e.element_type === 'audiotestsrc' && e.id.startsWith('e-mxl-silence-'));
++    expect(outOfPad(flow, `${silence!.id}:src`)).toEqual([`${result.sourceAudioOffsetBlockIds['video_in_1']}:in`]);
++  });
++
++  it('writes only the flows the output names', async () => {
++    const strom = makeStromClient();
++    await activate(strom, [], [{ ...mxlOutput, mxl: { audioFlowId: PGM_A } }]);
++    const flow = strom.captured[0]!;
++    const [output] = byDef(flow, 'builtin.mxl_output');
++    expect(output!.properties).toMatchObject({ mode: 'audio', audio_flow_id: PGM_A });
++    expect(output!.properties).not.toHaveProperty('video_flow_id');
++    expect(intoPad(flow, `${output!.id}:video_in`)).toEqual([]);
++  });
++
++  it('refuses, naming the block, on a Strom without MXL, before creating a flow', async () => {
++    mxlSource('src-cam', { videoFlowId: CAM_V }, 'Cam A');
++    const strom = makeStromClient(['builtin.mixer']);
++    await expect(activate(strom, ['src-cam'])).rejects.toThrow('builtin.mxl_input (for source "Cam A")');
++    expect(strom.flows.create).not.toHaveBeenCalled();
++  });
++
++  it('does not read the block list for a production without MXL', async () => {
++    const strom = makeStromClient();
++    await activate(strom, ['__test1__']);
++    expect(strom.blocks.list).not.toHaveBeenCalled();
++  });
++});
+diff --git a/src/__tests__/mxl-routes.test.ts b/src/__tests__/mxl-routes.test.ts
+new file mode 100644
+index 0000000..71839f6
+--- /dev/null
++++ b/src/__tests__/mxl-routes.test.ts
+@@ -0,0 +1,200 @@
++/**
++ * Routes for MXL: source and output validation, health from the flow registry,
++ * flow discovery, and the refusal to activate on a Strom without the blocks.
++ *
++ * CouchDB, Strom, the registry and the WS controller are mocked.
++ */
++
++import { describe, it, expect, vi, beforeAll, beforeEach, afterAll } from 'vitest';
++import type { FastifyInstance } from 'fastify';
++
++const sources = vi.hoisted(() => ({ get: vi.fn(), insert: vi.fn(), find: vi.fn(), destroy: vi.fn() }));
++const outputs = vi.hoisted(() => ({ get: vi.fn(), insert: vi.fn(), find: vi.fn(), findTrusted: vi.fn(), destroy: vi.fn() }));
++const productions = vi.hoisted(() => ({ get: vi.fn(), insert: vi.fn(), find: vi.fn(), findTrusted: vi.fn() }));
++const stromBlocks = vi.hoisted(() => vi.fn());
++
++vi.mock('../db/index.js', () => ({
++  getDb: () => productions,
++  getSourcesDb: () => sources,
++  getOutputsDb: () => outputs,
++  getGatewaysDb: () => ({ get: vi.fn() }),
++  connectDb: vi.fn().mockResolvedValue(undefined),
++  isDbReady: vi.fn().mockResolvedValue(true),
++  isDbConnected: vi.fn().mockReturnValue(true),
++}));
++
++vi.mock('../ws/controller.js', () => ({
++  default: async () => {},
++  clearAudioState: vi.fn(),
++  clearPipState: vi.fn(),
++  clearFxState: vi.fn(),
++  clearClipStateForProduction: vi.fn(),
++}));
++
++vi.mock('../lib/flow-generator.js', () => ({ activateStromFlow: vi.fn(), deactivateStromFlow: vi.fn() }));
++
++vi.mock('../lib/strom.js', async (importOriginal) => {
++  const actual = await importOriginal<typeof import('../lib/strom.js')>();
++  class MockStromClient {
++    system = { version: vi.fn(), iceServers: vi.fn() };
++    flows = { get: vi.fn(), start: vi.fn(), stop: vi.fn(), delete: vi.fn() };
++    blocks = { list: stromBlocks };
++    mixer = { multiviewEndpoint: vi.fn() };
++    portLeases = { acquire: vi.fn(), renew: vi.fn(), release: vi.fn(), list: vi.fn(), get: vi.fn() };
++  }
++  return { ...actual, StromClient: MockStromClient };
++});
++
++vi.mock('../lib/strom-token.js', () => ({ getStromToken: vi.fn().mockResolvedValue('test-token') }));
++
++const V = '11111111-0000-4000-8000-00000000000a';
++const A = '11111111-0000-4000-8000-00000000001a';
++const originalEnv = { ...process.env };
++const registry = vi.fn();
++
++let app: FastifyInstance;
++
++beforeAll(async () => {
++  process.env['MXL_FLOW_REGISTRY_URL'] = 'http://registry.example/';
++  delete process.env['NODE_ENV'];
++  vi.stubGlobal('fetch', registry);
++  const { buildServer } = await import('../server.js');
++  app = await buildServer();
++});
++
++afterAll(() => {
++  process.env = { ...originalEnv };
++  vi.unstubAllGlobals();
++});
++
++beforeEach(() => {
++  vi.clearAllMocks();
++  sources.insert.mockResolvedValue({ ok: true, rev: '1-new' });
++  outputs.insert.mockResolvedValue({ ok: true, rev: '1-new' });
++  outputs.findTrusted.mockResolvedValue({ docs: [] });
++  productions.find.mockResolvedValue({ docs: [] });
++  productions.findTrusted.mockResolvedValue({ docs: [] });
++  registry.mockImplementation(async () =>
++    new Response(JSON.stringify({ domain: '/run/mxl', available: true, flows: [{ id: V, writerActive: true }] })),
++  );
++});
++
++const post = (url: string, payload: Record<string, unknown>) => app.inject({ method: 'POST', url, payload });
++const sourceDoc = (extra: Record<string, unknown> = {}) => ({
++  _id: 'src-1', _rev: '1-a', type: 'source', name: 'Cam A', streamType: 'mxl', address: '', status: 'inactive',
++  mxl: { videoFlowId: V }, createdAt: '', updatedAt: '', ...extra,
++});
++const outputDoc = (extra: Record<string, unknown> = {}) => ({
++  _id: 'output-1', _rev: '1-a', type: 'output', name: 'MXL PGM', outputType: 'mxl', mxl: { videoFlowId: V },
++  createdAt: '', updatedAt: '', ...extra,
++});
++
++describe('MXL sources', () => {
++  it('creates one, storing lower-case flow ids', async () => {
++    const res = await post('/api/v1/sources', { name: 'Cam A', streamType: 'mxl', address: '', mxl: { videoFlowId: V.toUpperCase(), delayMs: 200 } });
++    expect(res.statusCode).toBe(201);
++    expect(res.json()).toMatchObject({ streamType: 'mxl', mxl: { videoFlowId: V, delayMs: 200 } });
++    expect(sources.insert.mock.calls[0]![0]).toMatchObject({ mxl: { videoFlowId: V, delayMs: 200 }, address: '' });
++  });
++
++  it.each([
++    ['without mxl', { name: 'x', streamType: 'mxl', address: '' }],
++    ['with an address', { name: 'x', streamType: 'mxl', address: 'mxl:///run/mxl', mxl: { videoFlowId: V } }],
++    ['mxl on another type', { name: 'x', streamType: 'whip', address: '', mxl: { videoFlowId: V } }],
++    ['with no flow id', { name: 'x', streamType: 'mxl', address: '', mxl: {} }],
++  ])('rejects a source %s', async (_name, payload) => {
++    const res = await post('/api/v1/sources', payload);
++    expect(res.statusCode).toBe(400);
++    expect(sources.insert).not.toHaveBeenCalled();
++  });
++
++  it('drops mxl when the type changes away from it', async () => {
++    sources.get.mockResolvedValue(sourceDoc());
++    const res = await app.inject({ method: 'PATCH', url: '/api/v1/sources/src-1', payload: { streamType: 'whip' } });
++    expect(res.statusCode).toBe(200);
++    expect(sources.insert.mock.calls[0]![0]).not.toHaveProperty('mxl');
++  });
++
++  it('refuses a patch that would turn another type into mxl without flows', async () => {
++    sources.get.mockResolvedValue(sourceDoc({ streamType: 'whip', mxl: undefined }));
++    const res = await app.inject({ method: 'PATCH', url: '/api/v1/sources/src-1', payload: { streamType: 'mxl' } });
++    expect(res.statusCode).toBe(400);
++  });
++
++  it('reports health from the registry', async () => {
++    sources.get.mockResolvedValue(sourceDoc());
++    expect((await app.inject('/api/v1/sources/src-1')).json().health).toBe('healthy');
++    sources.get.mockResolvedValue(sourceDoc({ mxl: { videoFlowId: V, audioFlowId: A } }));
++    expect((await app.inject('/api/v1/sources/src-1')).json().health).toBe('down');
++    registry.mockRejectedValue(new Error('unreachable'));
++    expect((await app.inject('/api/v1/sources/src-1')).json().health).toBe('unknown');
++  });
++});
++
++describe('MXL outputs', () => {
++  it('creates one', async () => {
++    const res = await post('/api/v1/outputs', { name: 'MXL PGM', outputType: 'mxl', mxl: { videoFlowId: V, audioFlowId: A } });
++    expect(res.statusCode).toBe(201);
++    expect(res.json()).toMatchObject({ outputType: 'mxl', mxl: { videoFlowId: V, audioFlowId: A } });
++  });
++
++  it.each([
++    ['without mxl', { name: 'x', outputType: 'mxl' }],
++    ['with a url', { name: 'x', outputType: 'mxl', mxl: { videoFlowId: V }, url: 'srt://:0' }],
++    ['mxl on another type', { name: 'x', outputType: 'whep', mxl: { videoFlowId: V } }],
++  ])('rejects an output %s', async (_name, payload) => {
++    expect((await post('/api/v1/outputs', payload)).statusCode).toBe(400);
++    expect(outputs.insert).not.toHaveBeenCalled();
++  });
++
++  it('refuses a flow another output already writes', async () => {
++    outputs.findTrusted.mockResolvedValue({ docs: [outputDoc({ _id: 'output-other', name: 'First' })] });
++    const res = await post('/api/v1/outputs', { name: 'Second', outputType: 'mxl', mxl: { videoFlowId: V } });
++    expect(res.statusCode).toBe(409);
++    expect(res.json().error).toContain('"First"');
++  });
++
++  it('refuses new flow ids while the output is on air', async () => {
++    outputs.get.mockResolvedValue(outputDoc());
++    productions.find.mockResolvedValue({ docs: [{ _id: 'prod-1', status: 'active', outputAssignments: [{ outputId: 'output-1' }] }] });
++    const res = await app.inject({ method: 'PATCH', url: '/api/v1/outputs/output-1', payload: { mxl: { videoFlowId: A } } });
++    expect(res.statusCode).toBe(409);
++  });
++
++  it('reads down when a live production does not write its flows', async () => {
++    productions.findTrusted.mockResolvedValue({ docs: [{ stromFlowId: 'f', outputAssignments: [{ outputId: 'output-1' }] }] });
++    outputs.get.mockResolvedValue(outputDoc());
++    expect((await app.inject('/api/v1/outputs/output-1')).json().status).toBe('healthy');
++    outputs.get.mockResolvedValue(outputDoc({ mxl: { videoFlowId: A } }));
++    expect((await app.inject('/api/v1/outputs/output-1')).json().status).toBe('down');
++  });
++});
++
++describe('GET /api/v1/mxl/flows', () => {
++  it('passes the registry listing on', async () => {
++    const res = await app.inject('/api/v1/mxl/flows');
++    expect(res.statusCode).toBe(200);
++    expect(res.json()).toMatchObject({ configured: true, available: true, domain: '/run/mxl', flows: [{ id: V }] });
++    expect(registry.mock.calls[0]![0]).toBe('http://registry.example/mxl/flows');
++  });
++
++  it('answers 502 when the registry cannot be read', async () => {
++    registry.mockRejectedValue(new Error('unreachable'));
++    expect((await app.inject('/api/v1/mxl/flows')).statusCode).toBe(502);
++  });
++});
++
++describe('POST /api/v1/productions/:id/activate with MXL', () => {
++  it('answers 422 with the missing block and leaves the production alone', async () => {
++    productions.get.mockResolvedValue({
++      _id: 'prod-1', type: 'production', name: 'P', status: 'inactive',
++      sources: [{ sourceId: 'src-1', mixerInput: 'video_in_0' }], outputAssignments: [],
++    });
++    sources.get.mockResolvedValue(sourceDoc());
++    stromBlocks.mockResolvedValue({ blocks: [{ id: 'builtin.mixer' }] });
++    const res = await post('/api/v1/productions/prod-1/activate', {});
++    expect(res.statusCode).toBe(422);
++    expect(res.json().error).toContain('builtin.mxl_input (for source "Cam A")');
++    expect(productions.insert).not.toHaveBeenCalled();
++  });
++});
+diff --git a/src/__tests__/mxl.test.ts b/src/__tests__/mxl.test.ts
+new file mode 100644
+index 0000000..cc035eb
+--- /dev/null
++++ b/src/__tests__/mxl.test.ts
+@@ -0,0 +1,104 @@
++/**
++ * MXL validation, block properties, the missing-block message, and health from
++ * the flow registry (`docs/specs/mxl.md`).
++ */
++
++import { describe, it, expect, vi } from 'vitest';
++import {
++  MxlOutputInput, MxlSourceInput, mxlBlockProperties, mxlFlowsHealth, mxlUnavailableReason,
++  listRegistryFlows, type MxlRegistryListing,
++} from '../lib/mxl.js';
++
++const V = '11111111-0000-4000-8000-00000000000a';
++const A = '11111111-0000-4000-8000-00000000001a';
++
++describe('mxl input validation', () => {
++  it('lower-cases flow ids, which Strom requires', () => {
++    expect(MxlSourceInput.parse({ videoFlowId: V.toUpperCase() })).toEqual({ videoFlowId: V });
++  });
++
++  it.each([
++    ['no flow at all', {}],
++    ['a flow id that is not a UUID', { videoFlowId: 'camera-1' }],
++    ['the same id for video and audio', { videoFlowId: V, audioFlowId: V }],
++    ['a relative domain', { videoFlowId: V, domain: 'run/mxl' }],
++    ['a domain that climbs', { videoFlowId: V, domain: '/run/../etc' }],
++    ['a negative delay', { videoFlowId: V, delayMs: -1 }],
++    ['a delay over 10 s', { videoFlowId: V, delayMs: 10_001 }],
++    ['an unknown field', { videoFlowId: V, delay_ms: 5 }],
++  ])('rejects %s', (_name, input) => {
++    expect(MxlSourceInput.safeParse(input).success).toBe(false);
++  });
++
++  it('has no delay on an output', () => {
++    expect(MxlOutputInput.safeParse({ videoFlowId: V, delayMs: 100 }).success).toBe(false);
++  });
++});
++
++describe('mxlBlockProperties', () => {
++  it('names the mode by the flows and leaves unset values to Strom', () => {
++    expect(mxlBlockProperties({ videoFlowId: V, audioFlowId: A })).toEqual({ mode: 'audio_video', video_flow_id: V, audio_flow_id: A });
++    expect(mxlBlockProperties({ videoFlowId: V })).toEqual({ mode: 'video', video_flow_id: V });
++    expect(mxlBlockProperties({ audioFlowId: A, domain: '/run/mxl', delayMs: 0 })).toEqual({
++      mode: 'audio', audio_flow_id: A, domain: '/run/mxl', delay_ms: 0,
++    });
++  });
++});
++
++describe('mxlUnavailableReason', () => {
++  const blocks = (...ids: string[]) => ids.map((id) => ({ id })) as never;
++
++  it('names each missing block and what needs it', () => {
++    const reason = mxlUnavailableReason(blocks('builtin.mixer'), { sources: ['Cam A'], outputs: ['PGM'] });
++    expect(reason).toContain('builtin.mxl_input (for source "Cam A")');
++    expect(reason).toContain('builtin.mxl_output (for output "PGM")');
++  });
++
++  it('asks only for the blocks that are needed', () => {
++    expect(mxlUnavailableReason(blocks('builtin.mxl_input'), { sources: ['Cam A'], outputs: [] })).toBeNull();
++  });
++
++  it('does not guess when the block list is unreadable', () => {
++    expect(mxlUnavailableReason(null, { sources: ['Cam A'], outputs: [] })).toBeNull();
++  });
++});
++
++describe('mxlFlowsHealth', () => {
++  const listing = (writerActive: Array<[string, boolean | null]>): MxlRegistryListing => ({
++    domain: '/run/mxl',
++    available: true,
++    flows: writerActive.map(([id, w]) => ({ id, writerActive: w })),
++  });
++
++  it('is healthy when every named flow is written', () => {
++    expect(mxlFlowsHealth({ videoFlowId: V, audioFlowId: A }, listing([[V, true], [A, true]]))).toBe('healthy');
++  });
++
++  it('is down when a named flow is missing or not written', () => {
++    expect(mxlFlowsHealth({ videoFlowId: V, audioFlowId: A }, listing([[V, true]]))).toBe('down');
++    expect(mxlFlowsHealth({ videoFlowId: V }, listing([[V, false]]))).toBe('down');
++  });
++
++  it('is unknown when the registry cannot tell', () => {
++    expect(mxlFlowsHealth({ videoFlowId: V }, null)).toBe('unknown');
++    expect(mxlFlowsHealth({ videoFlowId: V }, listing([[V, null]]))).toBe('unknown');
++    expect(mxlFlowsHealth({ videoFlowId: V }, { ...listing([]), available: false })).toBe('unknown');
++    expect(mxlFlowsHealth({ videoFlowId: V, domain: '/run/other' }, listing([[V, true]]))).toBe('unknown');
++  });
++});
++
++describe('listRegistryFlows', () => {
++  it('reads GET {base}/mxl/flows', async () => {
++    const fetchMock = vi.fn().mockResolvedValue(
++      new Response(JSON.stringify({ domain: '/run/mxl', available: true, flows: [{ id: V, format: 'video', width: 1280, writerActive: true }] })),
++    );
++    const listing = await listRegistryFlows('http://registry.example/api/', fetchMock);
++    expect(fetchMock.mock.calls[0]![0]).toBe('http://registry.example/api/mxl/flows');
++    expect(listing.flows[0]).toMatchObject({ id: V, width: 1280, writerActive: true });
++  });
++
++  it('throws on an error status or another shape', async () => {
++    await expect(listRegistryFlows('http://r', vi.fn().mockResolvedValue(new Response('', { status: 500 })))).rejects.toThrow('HTTP 500');
++    await expect(listRegistryFlows('http://r', vi.fn().mockResolvedValue(new Response('{"flows":1}')))).rejects.toThrow();
++  });
++});
+diff --git a/src/config.ts b/src/config.ts
+index 325c0ac..ad5c3bb 100644
+--- a/src/config.ts
++++ b/src/config.ts
+@@ -190,6 +190,22 @@ export function buildStromPublicUrl(): string | undefined {
+   return raw.replace(/\/+$/, '');
+ }
+ 
++/**
++ * Parse `MXL_FLOW_REGISTRY_URL`, the base URL of a service answering
++ * `GET /mxl/flows` (see `docs/specs/mxl.md`), trailing slashes removed.
++ */
++export function buildMxlFlowRegistryUrl(): string | undefined {
++  const raw = optionalEnv('MXL_FLOW_REGISTRY_URL');
++  if (!raw) return undefined;
++  if (!/^https?:\/\//i.test(raw) || !URL.canParse(raw)) {
++    throw new Error(
++      `Invalid MXL_FLOW_REGISTRY_URL: "${redactUrlCredentials(raw)}" is not an http(s) URL. ` +
++        `Expected the form http(s)://host[:port][/path].`,
++    );
++  }
++  return raw.replace(/\/+$/, '');
++}
++
+ // Resolved once at import, like the rest of `config` (issues #537, #547).
+ const gpuMetering = resolveGpuMetering({
+   gpuPoolEnv: optionalEnv('GPU_POOL'),
+@@ -213,6 +229,8 @@ export const config = {
+    */
+   stromPublicUrl: buildStromPublicUrl(),
+   stromToken: process.env['STROM_AUTH_TOKEN'] ?? process.env['STROM_TOKEN'] ?? undefined,
++  /** Optional MXL flow registry, for flow discovery and MXL source/output health. */
++  mxlFlowRegistryUrl: buildMxlFlowRegistryUrl(),
+   /** 'osc' = PAT→SAT exchange via token.svc.prod.osaas.io (default for OSC-hosted Strom)
+    *  'direct' = API key used as Bearer token directly (self-hosted / non-OSC Strom) */
+   stromAuthMode: (process.env['STROM_AUTH_MODE'] ?? 'osc') as 'osc' | 'direct',
+diff --git a/src/db/types.ts b/src/db/types.ts
+index caa756a..a955986 100644
+--- a/src/db/types.ts
++++ b/src/db/types.ts
+@@ -24,7 +24,7 @@ export interface Macro {
+ 
+ // --------------- Source types ---------------
+ 
+-export type StreamType = 'srt' | 'efp' | 'whip' | 'test1' | 'test2' | 'html' | 'clip';
++export type StreamType = 'srt' | 'efp' | 'whip' | 'test1' | 'test2' | 'html' | 'clip' | 'mxl';
+ 
+ export type SourceStatus = 'active' | 'inactive';
+ 
+@@ -166,6 +166,22 @@ export interface HtmlSourceAuth {
+   profile?: HtmlSourceAuthProfile;
+ }
+ 
++/**
++ * The MXL flows an `mxl` source reads or an `mxl` output writes (see
++ * `docs/specs/mxl.md`). At least one flow id is set; ids are lower-case UUIDs.
++ */
++export interface MxlFlows {
++  videoFlowId?: string;
++  audioFlowId?: string;
++  /** MXL domain directory on the Strom host; absent = Strom's default. */
++  domain?: string;
++}
++
++export interface MxlSourceSettings extends MxlFlows {
++  /** Added to the flows' timestamps so late grains still play; absent = Strom's default. */
++  delayMs?: number;
++}
++
+ export interface SourceDoc {
+   _id: string;
+   _rev?: string;
+@@ -182,6 +198,8 @@ export interface SourceDoc {
+    * Additive, no migration: absent => 0. Only valid for srt/efp stream types.
+    */
+   audioStreamIndex?: number;
++  /** Present only for `streamType: 'mxl'`, whose `address` is empty. */
++  mxl?: MxlSourceSettings;
+   /**
+    * Authenticated-HTML-source auth material (issue #314). Present only for
+    * `streamType: 'html'`. Additive and defaulted-absent — every existing source
+@@ -266,7 +284,7 @@ export interface GraphicDoc {
+ 
+ // --------------- Output types ---------------
+ 
+-export type OutputType = 'mpegtssrt' | 'efpsrt' | 'whep' | 'recording' | 'rtmp';
++export type OutputType = 'mpegtssrt' | 'efpsrt' | 'whep' | 'recording' | 'rtmp' | 'mxl';
+ 
+ /**
+  * Platform preset for an RTMP destination (spec: rtmp-multi-destination.md,
+@@ -331,6 +349,8 @@ export interface OutputDoc {
+    * all pre-existing docs (additive, no migration).
+    */
+   rtmp?: RtmpDestination;
++  /** Present only when `outputType === 'mxl'`: the flows the programme is written to. */
++  mxl?: MxlFlows;
+   /**
+    * Optional id of the {@link StorageConnectionDoc} a `recording` output writes
+    * its segments to (issue #520, OL-21). Present only on `recording` outputs;
+diff --git a/src/lib/flow-generator.ts b/src/lib/flow-generator.ts
+index a54080a..2004547 100644
+--- a/src/lib/flow-generator.ts
++++ b/src/lib/flow-generator.ts
+@@ -11,6 +11,7 @@ import { DEFAULT_FLOW, type FlowTopology } from './default-flow.js';
+ import { decryptAddressPassphrase } from './srt-passphrase-crypto.js';
+ import { decryptStreamKey } from './rtmp-credentials-crypto.js';
+ import { composeRtmpUrl } from './rtmp.js';
++import { MXL_INPUT_BLOCK, MXL_OUTPUT_BLOCK, mxlBlockProperties, mxlUnavailableReason } from './mxl.js';
+ import { safeFlowProjection } from './log-redact.js';
+ import { VIRTUAL_SOURCES, assignAudioChannels } from './audio-channels.js';
+ import { assignReturnBuses, returnSendMatrix } from './return-feeds.js';
+@@ -305,6 +306,20 @@ export async function activateStromFlow(
+   let stromBlocks: Promise<readonly BlockDefinition[] | null> | undefined;
+   const getStromBlocks = () => (stromBlocks ??= readStromBlocks(strom));
+ 
++  // Refuse a production that needs MXL on a Strom without the blocks, naming
++  // what is missing. Strom's block list is only read when MXL is used.
++  const mxlNeeds = {
++    sources: liveAssignments
++      .map((a) => sourceMap.get(a.sourceId))
++      .filter((s): s is SourceDoc => s?.streamType === 'mxl')
++      .map((s) => s.name),
++    outputs: (outputDocs ?? []).filter((o) => o.outputType === 'mxl').map((o) => o.name),
++  };
++  if (mxlNeeds.sources.length > 0 || mxlNeeds.outputs.length > 0) {
++    const unavailable = mxlUnavailableReason(await getStromBlocks(), mxlNeeds);
++    if (unavailable) throw new Error(unavailable);
++  }
++
+   // Deep-clone the default flow so we don't mutate the module-level constant
+   const flow = JSON.parse(JSON.stringify(DEFAULT_FLOW)) as FlowTopology;
+ 
+@@ -779,7 +794,7 @@ export async function activateStromFlow(
+   // a 125 ms floor would be pure added delay. Use Strom's own mixer default instead.
+   const srtLatencies = sortedAssignments
+     .map((a) => sourceMap.get(a.sourceId) ?? (VIRTUAL_SOURCES[a.sourceId] as SourceDoc | undefined))
+-    .filter((s): s is SourceDoc => !!s && s.streamType !== 'test1' && s.streamType !== 'test2' && s.streamType !== 'whip' && s.streamType !== 'html')
++    .filter((s): s is SourceDoc => !!s && s.streamType !== 'test1' && s.streamType !== 'test2' && s.streamType !== 'whip' && s.streamType !== 'html' && s.streamType !== 'mxl')
+     .map((s) => s.latency ?? 125);
+   const maxSourceLatency = srtLatencies.length > 0 ? Math.max(...srtLatencies) : STROM_MIXER_MIN_UPSTREAM_LATENCY_MS;
+ 
+@@ -1045,6 +1060,73 @@ export async function activateStromFlow(
+           audioMixerBlock['properties'] = props;
+         }
+       }
++    } else if (source.streamType === 'mxl') {
++      // MXL source: builtin.mxl_input reads the flows from the domain Strom
++      // shares with their writers. The mixers expect picture and sound from
++      // every input, so a source naming only one flow gets black or silence for
++      // the other, as test patterns get a silent branch.
++      const mxl = source.mxl;
++      if (!mxl) throw new Error(`MXL source "${source.name}" names no flows`);
++      flow.blocks.push({
++        id: inputId,
++        block_definition_id: MXL_INPUT_BLOCK,
++        name: `MXL Input (V${padIndex})`,
++        properties: mxlBlockProperties(mxl),
++        position: { x: COL_INPUT, y: yPos },
++      });
++      if (mxl.videoFlowId) {
++        flow.links.push({ from: `${inputId}:video_out`, to: `${offsetId}:in` });
++      } else {
++        const elemId = `e-mxl-black-${padIndex}-${endpointSuffix}`;
++        const fmtId = `b-fmt-${padIndex}-${endpointSuffix}`;
++        flow.elements.push({
++          id: elemId,
++          element_type: 'videotestsrc',
++          properties: { pattern: 'black', 'is-live': true },
++          position: [COL_ELEM, yPos],
++        });
++        flow.blocks.push({
++          id: fmtId,
++          block_definition_id: 'builtin.videoformat',
++          name: `Format V${padIndex}`,
++          properties: { resolution: pgmResolution },
++          position: { x: COL_INPUT, y: yPos + 40 },
++        });
++        flow.links.push(
++          { from: `${elemId}:src`, to: `${fmtId}:video_in` },
++          { from: `${fmtId}:video_out`, to: `${offsetId}:in` },
++        );
++      }
++      let audioPad = `${inputId}:audio_out`;
++      if (!mxl.audioFlowId) {
++        const silenceId = `e-mxl-silence-${padIndex}-${endpointSuffix}`;
++        flow.elements.push({
++          id: silenceId,
++          element_type: 'audiotestsrc',
++          properties: { wave: 'silence', 'is-live': true },
++          position: [COL_ELEM, yPos - 80],
++        });
++        audioPad = `${silenceId}:src`;
++      }
++      const audioOffsetIdMxl = `b-audio-offset-${padIndex}-${endpointSuffix}`;
++      flow.blocks.push({
++        id: audioOffsetIdMxl,
++        block_definition_id: 'builtin.time_offset',
++        name: `Offset A${padIndex}`,
++        properties: { offset_ms: 0.0 },
++        position: { x: COL_OFFSET, y: yPos + 80 },
++      });
++      sourceAudioOffsetBlockIds[assignment.mixerInput] = audioOffsetIdMxl;
++      flow.links.push({ from: audioPad, to: `${audioOffsetIdMxl}:in` });
++      flow.links.push({ from: `${audioOffsetIdMxl}:out`, to: `${mixerBlockId}:audio_in_${stromPad}` });
++      if (audioMixerBlock && audioMixerBlockId) {
++        flow.links.push({ from: `${audioOffsetIdMxl}:out`, to: `${audioMixerBlockId}:input_${audioChannel + 1}` });
++        if (source.name) {
++          const props = (audioMixerBlock['properties'] ?? {}) as Record<string, unknown>;
++          props[`ch${audioChannel + 1}_label`] = source.name;
++          audioMixerBlock['properties'] = props;
++        }
++      }
+     } else {
+       // srt → builtin.mpegtssrt_input, efp → builtin.efpsrt_input
+       // Audio-stream selection (spec §5.3/§5.4, ADR-010): an srt source with
+@@ -1368,6 +1450,27 @@ export async function activateStromFlow(
+         }
+         whepOutputEntries.push({ outputId: outputDoc._id, endpointId });
+         outputBlockIndex++;
++      } else if (outputDoc.outputType === 'mxl') {
++        // MXL output: the raw programme, straight from the mixers. No encoder:
++        // builtin.mxl_output converts to what an MXL flow holds.
++        if (!outputDoc.mxl) continue;
++        const videoPad = mixerBlockId ? `${mixerBlockId}:pgm_out` : null;
++        const flows = {
++          ...outputDoc.mxl,
++          videoFlowId: videoPad ? outputDoc.mxl.videoFlowId : undefined,
++          audioFlowId: mainAudioSource ? outputDoc.mxl.audioFlowId : undefined,
++        };
++        if (!flows.videoFlowId && !flows.audioFlowId) continue;
++        flow.blocks.push({
++          id: blockId,
++          block_definition_id: MXL_OUTPUT_BLOCK,
++          name: outputDoc.name,
++          properties: { ...mxlBlockProperties(flows), label: outputDoc.name },
++          position: { x: COL_OUTPUT, y: ROW_START + outputBlockIndex * ROW_H },
++        });
++        outputBlockIndex++;
++        if (flows.videoFlowId) flow.links.push({ from: videoPad!, to: `${blockId}:video_in` });
++        if (flows.audioFlowId) flow.links.push({ from: mainAudioSource!, to: `${blockId}:audio_in` });
+       } else if (outputDoc.outputType === 'rtmp') {
+         // RTMP multi-destination (spec: rtmp-multi-destination.md, ADR-004).
+         // One builtin.rtmp_output per assigned rtmp output, wired from the
+diff --git a/src/lib/mxl.ts b/src/lib/mxl.ts
+new file mode 100644
+index 0000000..915b3f5
+--- /dev/null
++++ b/src/lib/mxl.ts
+@@ -0,0 +1,158 @@
++/**
++ * MXL (Media eXchange Layer) sources and outputs: raw video and audio shared
++ * between processes on one host through a "domain" directory on a tmpfs.
++ *
++ * Open Live never touches the media. It tells Strom's MXL Input / MXL Output
++ * blocks which flows to read and write, and asks an optional flow registry
++ * which flows exist and have a writer. See `docs/specs/mxl.md`.
++ */
++
++import { z } from 'zod';
++import type { MxlFlows, MxlSourceSettings, OutputStatus } from '../db/types.js';
++import type { BlockDefinition } from './strom.js';
++
++export const MXL_INPUT_BLOCK = 'builtin.mxl_input';
++export const MXL_OUTPUT_BLOCK = 'builtin.mxl_output';
++
++const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
++
++// Strom's blocks take lower-case UUIDs only, so that is what gets stored.
++const flowId = z
++  .string()
++  .regex(UUID_RE, 'must be a flow id (UUID)')
++  .transform((id) => id.toLowerCase());
++
++// Strom decides which domains are allowed; this only keeps the value a plain
++// absolute path.
++const domain = z
++  .string()
++  .max(256)
++  .regex(/^\/[^\0]*$/, 'must be an absolute path')
++  .refine((path) => !path.split('/').includes('..'), 'must not contain ".."');
++
++const flowsShape = {
++  videoFlowId: flowId.optional(),
++  audioFlowId: flowId.optional(),
++  domain: domain.optional(),
++};
++
++function checkFlowIds(value: MxlFlows, ctx: z.RefinementCtx): void {
++  if (!value.videoFlowId && !value.audioFlowId) {
++    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'videoFlowId or audioFlowId is required' });
++  } else if (value.videoFlowId === value.audioFlowId) {
++    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'videoFlowId and audioFlowId must differ' });
++  }
++}
++
++/** `mxl` on an output: the flows Strom writes the programme to. */
++export const MxlOutputInput = z.object(flowsShape).strict().superRefine(checkFlowIds);
++
++/** `mxl` on a source: the flows Strom reads, and how late their grains may arrive. */
++export const MxlSourceInput = z
++  .object({ ...flowsShape, delayMs: z.number().int().min(0).max(10_000).optional() })
++  .strict()
++  .superRefine(checkFlowIds);
++
++/** The `mode` property of Strom's MXL blocks, from the flows that are named. */
++export function mxlMode(flows: MxlFlows): 'audio_video' | 'video' | 'audio' {
++  if (flows.videoFlowId && flows.audioFlowId) return 'audio_video';
++  return flows.videoFlowId ? 'video' : 'audio';
++}
++
++/** Block properties shared by MXL Input and MXL Output. Unset values are left to Strom's defaults. */
++export function mxlBlockProperties(flows: MxlFlows | MxlSourceSettings): Record<string, unknown> {
++  const delayMs = (flows as MxlSourceSettings).delayMs;
++  return {
++    mode: mxlMode(flows),
++    ...(flows.videoFlowId ? { video_flow_id: flows.videoFlowId } : {}),
++    ...(flows.audioFlowId ? { audio_flow_id: flows.audioFlowId } : {}),
++    ...(flows.domain ? { domain: flows.domain } : {}),
++    ...(delayMs !== undefined ? { delay_ms: delayMs } : {}),
++  };
++}
++
++/**
++ * Why this Strom cannot run a production with these MXL needs, or null when it
++ * can. An unreadable block list (`null`) answers null: creating the flow then
++ * reports an unreachable Strom better than a guess here would.
++ */
++export function mxlUnavailableReason(
++  blocks: readonly BlockDefinition[] | null,
++  needs: { sources: readonly string[]; outputs: readonly string[] },
++): string | null {
++  if (!blocks) return null;
++  const have = new Set(blocks.map((b) => b.id));
++  const missing: string[] = [];
++  if (needs.sources.length > 0 && !have.has(MXL_INPUT_BLOCK)) {
++    missing.push(`${MXL_INPUT_BLOCK} (for source ${needs.sources.map((n) => `"${n}"`).join(', ')})`);
++  }
++  if (needs.outputs.length > 0 && !have.has(MXL_OUTPUT_BLOCK)) {
++    missing.push(`${MXL_OUTPUT_BLOCK} (for output ${needs.outputs.map((n) => `"${n}"`).join(', ')})`);
++  }
++  if (missing.length === 0) return null;
++  return (
++    `This Strom has no ${missing.join(' or ')}. ` +
++    'Use a Strom with the MXL blocks and the gst-mxl-rs plugin, or remove the MXL source or output from the production.'
++  );
++}
++
++// --------------- Flow registry ---------------
++
++const RegistryFlow = z.object({
++  id: z.string(),
++  label: z.string().nullish(),
++  format: z.string().nullish(),
++  mediaType: z.string().nullish(),
++  width: z.number().nullish(),
++  height: z.number().nullish(),
++  interlaceMode: z.string().nullish(),
++  rate: z.string().nullish(),
++  sampleRate: z.string().nullish(),
++  channels: z.number().nullish(),
++  groupHints: z.array(z.string()).nullish(),
++  /** Whether a process is writing the flow; null or absent when the registry cannot tell. */
++  writerActive: z.boolean().nullish(),
++});
++
++const RegistryListing = z.object({
++  domain: z.string(),
++  available: z.boolean(),
++  error: z.string().nullish(),
++  flows: z.array(RegistryFlow),
++});
++
++export type MxlRegistryListing = z.infer<typeof RegistryListing>;
++
++export const MXL_REGISTRY_TIMEOUT_MS = 2000;
++
++/** `GET {baseUrl}/mxl/flows`. Throws when the registry cannot be reached or answers something else. */
++export async function listRegistryFlows(
++  baseUrl: string,
++  fetchImpl: typeof fetch = fetch,
++): Promise<MxlRegistryListing> {
++  const res = await fetchImpl(`${baseUrl.replace(/\/+$/, '')}/mxl/flows`, {
++    signal: AbortSignal.timeout(MXL_REGISTRY_TIMEOUT_MS),
++  });
++  if (!res.ok) throw new Error(`MXL flow registry answered HTTP ${res.status}`);
++  return RegistryListing.parse(await res.json());
++}
++
++/**
++ * Health of a set of MXL flows as the registry sees them:
++ *  - `healthy`: every named flow has a writer;
++ *  - `down`: a named flow is missing, or has no writer;
++ *  - `unknown`: no listing, an unreadable domain, a different domain than the
++ *    registry reads, or the registry cannot tell whether a flow is written.
++ */
++export function mxlFlowsHealth(flows: MxlFlows, listing: MxlRegistryListing | null): OutputStatus {
++  if (!listing || !listing.available) return 'unknown';
++  if (flows.domain && flows.domain.replace(/\/+$/, '') !== listing.domain.replace(/\/+$/, '')) return 'unknown';
++  let unsure = false;
++  for (const id of [flows.videoFlowId, flows.audioFlowId]) {
++    if (!id) continue;
++    const flow = listing.flows.find((f) => f.id.toLowerCase() === id);
++    if (!flow || flow.writerActive === false) return 'down';
++    if (flow.writerActive !== true) unsure = true;
++  }
++  return unsure ? 'unknown' : 'healthy';
++}
+diff --git a/src/routes/mxl.ts b/src/routes/mxl.ts
+new file mode 100644
+index 0000000..3fd38bf
+--- /dev/null
++++ b/src/routes/mxl.ts
+@@ -0,0 +1,23 @@
++import type { FastifyPluginAsync } from 'fastify';
++import { config } from '../config.js';
++import { listRegistryFlows } from '../lib/mxl.js';
++
++/** Discovery of MXL flows, for choosing the flows of an mxl source or output. */
++const mxlRoutes: FastifyPluginAsync = async (fastify) => {
++  // `configured: false` is a normal deployment without a registry: flow ids are
++  // then typed in by hand.
++  fastify.get('/api/v1/mxl/flows', async (req, reply) => {
++    if (!config.mxlFlowRegistryUrl) {
++      return reply.send({ configured: false, available: false, flows: [] });
++    }
++    try {
++      const listing = await listRegistryFlows(config.mxlFlowRegistryUrl);
++      return reply.send({ configured: true, ...listing });
++    } catch (err) {
++      req.log.warn({ err }, 'GET /api/v1/mxl/flows — flow registry could not be read');
++      return reply.status(502).send({ error: 'MXL flow registry could not be read', statusCode: 502 });
++    }
++  });
++};
++
++export default mxlRoutes;
+diff --git a/src/routes/outputs.ts b/src/routes/outputs.ts
+index 718a1a1..271ee61 100644
+--- a/src/routes/outputs.ts
++++ b/src/routes/outputs.ts
+@@ -15,6 +15,9 @@ import { config, isObjectStorageConfigured } from '../config.js';
+ import { DEFAULT_CONNECTION_ID } from '../lib/storage-connection.js';
+ import { isDocNotFoundError } from '../lib/db-errors.js';
+ import { srtWriteErrorBody, writeWithSrtAddress } from '../services/srt-address-write.js';
++import { MxlOutputInput, mxlFlowsHealth, type MxlRegistryListing } from '../lib/mxl.js';
++import { currentMxlListing } from '../services/mxl-registry.js';
++import type { MxlFlows } from '../db/types.js';
+ 
+ const SRT_OUTPUT_TYPES = new Set(['mpegtssrt', 'efpsrt']);
+ 
+@@ -58,6 +61,32 @@ function outputStatusFor(outputId: string, live: Set<string> | null): OutputStat
+   return deriveOutputStatus({ stromKnown: true, productionActive: isLive, flowRunning: isLive });
+ }
+ 
++/**
++ * Status of any output. For an `mxl` output of a live production the flow
++ * registry adds what Strom's flow-level signal cannot say: whether the output's
++ * flows are being written. Without a configured registry it reads like the
++ * other output types.
++ */
++function statusFor(doc: OutputDoc, live: Set<string> | null, listing: MxlRegistryListing | null): OutputStatus {
++  const status = outputStatusFor(doc._id, live);
++  if (status !== 'healthy' || !doc.mxl || !config.mxlFlowRegistryUrl) return status;
++  return mxlFlowsHealth(doc.mxl, listing);
++}
++
++/**
++ * The name of another `mxl` output that writes one of these flows, or null. A
++ * flow takes one writer, so two outputs must not name the same one.
++ */
++async function mxlFlowHolder(flows: MxlFlows, selfId: string): Promise<string | null> {
++  // findTrusted: literal selector written here, no request data (#257)
++  const result = await getOutputsDb().findTrusted({ selector: { type: 'output', outputType: 'mxl' }, limit: 200 });
++  const wanted = [flows.videoFlowId, flows.audioFlowId].filter(Boolean);
++  const holder = (result.docs as unknown as OutputDoc[]).find(
++    (o) => o._id !== selfId && [o.mxl?.videoFlowId, o.mxl?.audioFlowId].some((id) => id && wanted.includes(id)),
++  );
++  return holder?.name ?? null;
++}
++
+ /**
+  * True if `outputId` is assigned to any active/activating production. Used to
+  * block a destructive mutation (delete, or an RTMP key/platform change) while a
+@@ -114,7 +143,9 @@ const RtmpInput = z.object({
+ 
+ const OutputInput = z.object({
+   name: z.string().min(1).max(256),
+-  outputType: z.enum(['mpegtssrt', 'efpsrt', 'whep', 'recording', 'rtmp']),
++  outputType: z.enum(['mpegtssrt', 'efpsrt', 'whep', 'recording', 'rtmp', 'mxl']),
++  // The flows an mxl output writes the programme to.
++  mxl: MxlOutputInput.optional(),
+   url: z.string().optional(),
+   rtmp: RtmpInput.optional(),
+   // Optional storage connection for a `recording` output (issue #520). Absent =
+@@ -133,6 +164,15 @@ const OutputInput = z.object({
+   if (!isRtmp && data.rtmp) {
+     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['rtmp'], message: 'rtmp is only valid on an rtmp output' });
+   }
++  if (data.outputType === 'mxl' && !data.mxl) {
++    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['mxl'], message: 'mxl is required for an mxl output' });
++  }
++  if (data.outputType !== 'mxl' && data.mxl) {
++    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['mxl'], message: 'mxl is only valid on an mxl output' });
++  }
++  if (data.outputType === 'mxl' && data.url !== undefined) {
++    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['url'], message: 'url is not valid on an mxl output' });
++  }
+   // `url` is an SRT-only field — reject it on an rtmp output so the key can
+   // never be smeared into a URL / the derived connect address.
+   if (isRtmp && data.url !== undefined) {
+@@ -164,6 +204,8 @@ const OutputInput = z.object({
+ 
+ const OutputPatch = z.object({
+   name: z.string().min(1).max(256).optional(),
++  // Replaces the stored flows as a whole.
++  mxl: MxlOutputInput.optional(),
+   url: z.string().optional(),
+   rtmp: z.object({
+     platform: z.enum(['youtube', 'twitch', 'facebook', 'custom']).optional(),
+@@ -231,8 +273,12 @@ const outputsRoutes: FastifyPluginAsync = async (fastify) => {
+       return reply.status(503).send({ error: 'Database unavailable' });
+     }
+     const docs = Array.isArray(result?.docs) ? result.docs : [];
+-    const [live, strom] = await Promise.all([liveOutputIds(fastify.log), srtCapabilitiesFor(docs.map((d) => d.url))]);
+-    return reply.send(docs.map((doc) => toApi(doc, outputStatusFor(doc._id, live), strom)));
++    const [live, strom, listing] = await Promise.all([
++      liveOutputIds(fastify.log),
++      srtCapabilitiesFor(docs.map((d) => d.url)),
++      currentMxlListing(docs.some((d) => d.mxl), fastify.log),
++    ]);
++    return reply.send(docs.map((doc) => toApi(doc, statusFor(doc, live, listing), strom)));
+   });
+ 
+   fastify.post('/api/v1/outputs', async (req, reply) => {
+@@ -275,6 +321,12 @@ const outputsRoutes: FastifyPluginAsync = async (fastify) => {
+       await getOutputsDb().insert(doc);
+       return reply.status(201).send(toApi(doc));
+     }
++    if (body.outputType === 'mxl') {
++      const holder = await mxlFlowHolder(body.mxl!, id);
++      if (holder !== null) {
++        return reply.status(409).send({ error: `MXL flow is already written by output "${holder}"`, statusCode: 409 });
++      }
++    }
+     const buildDoc = (url: string | undefined): OutputDoc => {
+       const now = new Date().toISOString();
+       return {
+@@ -284,6 +336,7 @@ const outputsRoutes: FastifyPluginAsync = async (fastify) => {
+         outputType: body.outputType,
+         // Encrypt any embedded SRT passphrase before it touches CouchDB (issue #260).
+         url: url !== undefined ? encryptAddressPassphrase(url) : url,
++        ...(body.outputType === 'mxl' ? { mxl: body.mxl } : {}),
+         // Storage connection for a recording output (issue #520); absent = default.
+         ...(body.outputType === 'recording' && body.connectionId ? { connectionId: body.connectionId } : {}),
+         createdAt: now,
+@@ -316,8 +369,12 @@ const outputsRoutes: FastifyPluginAsync = async (fastify) => {
+   fastify.get<{ Params: { id: string } }>('/api/v1/outputs/:id', async (req, reply) => {
+     try {
+       const doc = await getOutputsDb().get(req.params.id);
+-      const [live, strom] = await Promise.all([liveOutputIds(fastify.log), srtCapabilitiesFor([doc.url])]);
+-      return reply.send(toApi(doc, outputStatusFor(doc._id, live), strom));
++      const [live, strom, listing] = await Promise.all([
++        liveOutputIds(fastify.log),
++        srtCapabilitiesFor([doc.url]),
++        currentMxlListing(!!doc.mxl, fastify.log),
++      ]);
++      return reply.send(toApi(doc, statusFor(doc, live, listing), strom));
+     } catch {
+       return reply.status(404).send({ error: 'Output not found', statusCode: 404 });
+     }
+@@ -339,6 +396,22 @@ const outputsRoutes: FastifyPluginAsync = async (fastify) => {
+       if (doc.outputType === 'rtmp' && body.url !== undefined) {
+         return reply.status(400).send({ error: 'url is not valid on an rtmp output', statusCode: 400 });
+       }
++      if (body.mxl && doc.outputType !== 'mxl') {
++        return reply.status(400).send({ error: 'mxl is only valid on an mxl output', statusCode: 400 });
++      }
++      if (doc.outputType === 'mxl' && body.url !== undefined) {
++        return reply.status(400).send({ error: 'url is not valid on an mxl output', statusCode: 400 });
++      }
++      if (body.mxl) {
++        // The flow ids are part of the running flow, as an RTMP URL is.
++        if (await outputInActiveProduction(doc._id)) {
++          return reply.status(409).send({ error: 'Output is used in an active production', statusCode: 409 });
++        }
++        const holder = await mxlFlowHolder(body.mxl, doc._id);
++        if (holder !== null) {
++          return reply.status(409).send({ error: `MXL flow is already written by output "${holder}"`, statusCode: 409 });
++        }
++      }
+       if (body.connectionId !== undefined && doc.outputType !== 'recording') {
+         return reply.status(400).send({ error: 'connectionId is only valid on a recording output', statusCode: 400 });
+       }
+diff --git a/src/routes/productions.ts b/src/routes/productions.ts
+index fa4cc28..af5c0fb 100644
+--- a/src/routes/productions.ts
++++ b/src/routes/productions.ts
+@@ -10,6 +10,7 @@ import { StromClient, StromClientError } from '../lib/strom.js';
+ import { getStromToken } from '../lib/strom-token.js';
+ import { stromBrowserBaseUrl } from '../lib/strom-public-url.js';
+ import { activateStromFlow, deactivateStromFlow } from '../lib/flow-generator.js';
++import { mxlActivationError } from '../services/mxl-activation.js';
+ import { expandToStoredPadIndex } from '../lib/mixer-input-map.js';
+ import { PREVIEW_STREAM_TYPES } from '../lib/commentator-preview.js';
+ import { setTally, broadcast, getSubscriberCount, getWatcherCount } from '../services/tally.service.js';
+@@ -1544,6 +1545,14 @@ const productionsRoutes: FastifyPluginAsync = async (fastify) => {
+         }
+       }
+ 
++      // Guard: an MXL source or output needs a Strom with the MXL blocks. Said
++      // here, where the operator sees it; a failed activation only resets the
++      // production to inactive.
++      const mxlError = await mxlActivationError(doc, req.log);
++      if (mxlError) {
++        return reply.status(422).send({ error: mxlError, statusCode: 422 });
++      }
++
+       // Resolve the public base URL for WHIP callback URLs BEFORE mutating any
+       // state. Prefers the explicitly configured PUBLIC_BASE_URL; otherwise
+       // derives it from trustProxy-aware request fields and validates the host
+diff --git a/src/routes/sources.ts b/src/routes/sources.ts
+index db98366..55eaae9 100644
+--- a/src/routes/sources.ts
++++ b/src/routes/sources.ts
+@@ -2,7 +2,9 @@ import type { FastifyPluginAsync } from 'fastify';
+ import { randomUUID } from 'crypto';
+ import { z } from 'zod';
+ import { getSourcesDb, getGatewaysDb, getDb } from '../db/index.js';
+-import type { SourceDoc, ProductionDoc, HtmlSourceAuth } from '../db/types.js';
++import type { SourceDoc, ProductionDoc, HtmlSourceAuth, OutputStatus } from '../db/types.js';
++import { MxlSourceInput, mxlFlowsHealth } from '../lib/mxl.js';
++import { currentMxlListing } from '../services/mxl-registry.js';
+ import { mutateProductionDoc, IDLE_PRODUCTION_STATUSES } from './productions.js';
+ import { graphicUrl, srtUrl } from '../lib/url-validation.js';
+ import { deserializeClipReference } from '../lib/clip-reference.js';
+@@ -123,10 +125,27 @@ function validateSourceAuth(
+   }
+ }
+ 
++/** `mxl` belongs on an mxl source and only there; such a source has no address. */
++function validateSourceMxl(
++  streamType: string,
++  address: string,
++  mxl: unknown,
++  ctx: z.RefinementCtx,
++): void {
++  if (streamType === 'mxl') {
++    if (!mxl) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['mxl'], message: 'mxl is required for an mxl source' });
++    if (address !== '') ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['address'], message: 'address must be empty for an mxl source' });
++  } else if (mxl) {
++    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['mxl'], message: 'mxl is only valid on an mxl source' });
++  }
++}
++
+ const SourceInput = z.object({
+   name: z.string().min(1).max(256),
+   address: z.string(),
+-  streamType: z.enum(['srt', 'efp', 'whip', 'html', 'clip']),
++  streamType: z.enum(['srt', 'efp', 'whip', 'html', 'clip', 'mxl']),
++  // The flows an mxl source reads.
++  mxl: MxlSourceInput.optional(),
+   status: z.enum(['active', 'inactive']).default('inactive'),
+   liveCamera: z.boolean().optional(),
+   latency: z.number().int().min(20).max(8000).optional(),
+@@ -142,12 +161,15 @@ const SourceInput = z.object({
+ }).superRefine((data, ctx) => {
+   validateSourceAddress(data.streamType, data.address, ctx);
+   validateSourceAuth(data.streamType, data.auth, ctx);
++  validateSourceMxl(data.streamType, data.address, data.mxl, ctx);
+ });
+ 
+ const SourcePatch = z.object({
+   name: z.string().min(1).max(256).optional(),
+   address: z.string().optional(),
+-  streamType: z.enum(['srt', 'efp', 'whip', 'html', 'clip']).optional(),
++  streamType: z.enum(['srt', 'efp', 'whip', 'html', 'clip', 'mxl']).optional(),
++  // Replaces the stored flows as a whole. Takes effect at the next activation.
++  mxl: MxlSourceInput.optional(),
+   status: z.enum(['active', 'inactive']).optional(),
+   liveCamera: z.boolean().optional(),
+   latency: z.number().int().min(20).max(8000).optional(),
+@@ -261,7 +283,7 @@ async function gatewayExists(gatewayId: string): Promise<boolean> {
+   }
+ }
+ 
+-function toApi(doc: SourceDoc, strom?: SrtStromInfo) {
++function toApi(doc: SourceDoc, strom?: SrtStromInfo, health?: OutputStatus) {
+   // Strip internal-only fields: `_rev`/`type` (CouchDB bookkeeping) and
+   // `authHeaderValueEnc` (the encrypted header credential — NEVER returned).
+   const { _id, _rev, type, authHeaderValueEnc, auth, ...rest } = doc;
+@@ -300,6 +322,8 @@ function toApi(doc: SourceDoc, strom?: SrtStromInfo) {
+   //
+   // KNOWN INTERIM LIMITATION: a publisher that drops without sending a WHIP
+   // DELETE stays `connected` here — see `src/services/whip-ingest-state.ts`.
++  // Read-only, for mxl sources on reads: whether the flows have a writer.
++  if (health !== undefined) api['health'] = health;
+   const liveIngest = getWhipIngestState(_id);
+   if (liveIngest) {
+     api['liveIngest'] = { state: liveIngest.state, changedAt: liveIngest.changedAt };
+@@ -333,7 +357,7 @@ const sourcesRoutes: FastifyPluginAsync = async (fastify) => {
+   fastify.get<{ Querystring: { streamType?: string } }>('/api/v1/sources', async (req, reply) => {
+     const db = getSourcesDb();
+     // Optional ?streamType= filter (e.g. `clip` so a UI can list available clips).
+-    const streamTypeParsed = z.enum(['srt', 'efp', 'whip', 'html', 'clip']).optional().safeParse(req.query?.streamType);
++    const streamTypeParsed = z.enum(['srt', 'efp', 'whip', 'html', 'clip', 'mxl']).optional().safeParse(req.query?.streamType);
+     if (!streamTypeParsed.success) {
+       return reply.status(400).send({ error: 'Invalid streamType filter', statusCode: 400 });
+     }
+@@ -348,7 +372,8 @@ const sourcesRoutes: FastifyPluginAsync = async (fastify) => {
+     }
+     const docs = Array.isArray(result?.docs) ? result.docs : [];
+     const strom = await srtCapabilitiesFor(docs.map((d) => d.address));
+-    return reply.send(docs.map((doc) => toApi(doc, strom)));
++    const listing = await currentMxlListing(docs.some((d) => d.mxl), fastify.log);
++    return reply.send(docs.map((doc) => toApi(doc, strom, doc.mxl ? mxlFlowsHealth(doc.mxl, listing) : undefined)));
+   });
+ 
+   // Create a source
+@@ -384,6 +409,7 @@ const sourcesRoutes: FastifyPluginAsync = async (fastify) => {
+         // Only persist gatewayId when supplied — existing clients omit it and
+         // the field stays absent, keeping the doc backward-compatible.
+         ...(body.gatewayId !== undefined ? { gatewayId: body.gatewayId } : {}),
++        ...(body.mxl ? { mxl: body.mxl } : {}),
+         ...(stored ? { auth: stored.auth } : {}),
+         ...(stored?.enc ? { authHeaderValueEnc: stored.enc } : {}),
+         createdAt: now,
+@@ -417,7 +443,8 @@ const sourcesRoutes: FastifyPluginAsync = async (fastify) => {
+   fastify.get<{ Params: { id: string } }>('/api/v1/sources/:id', async (req, reply) => {
+     try {
+       const doc = await getSourcesDb().get(req.params.id);
+-      return reply.send(toApi(doc, await srtCapabilitiesFor([doc.address])));
++      const health = doc.mxl ? mxlFlowsHealth(doc.mxl, await currentMxlListing(true, fastify.log)) : undefined;
++      return reply.send(toApi(doc, await srtCapabilitiesFor([doc.address]), health));
+     } catch {
+       return reply.status(404).send({ error: 'Source not found', statusCode: 404 });
+     }
+@@ -441,7 +468,17 @@ const sourcesRoutes: FastifyPluginAsync = async (fastify) => {
+       if (body.audioStreamIndex !== undefined && effectiveStreamType !== 'srt' && effectiveStreamType !== 'efp') {
+         return reply.status(400).send({ error: 'audioStreamIndex is only valid for srt/efp sources', statusCode: 400 });
+       }
+-      if (effectiveAddress) {
++      if (effectiveStreamType === 'mxl') {
++        if (!(body.mxl ?? doc.mxl)) {
++          return reply.status(400).send({ error: 'mxl is required for an mxl source', statusCode: 400 });
++        }
++        if (body.address) {
++          return reply.status(400).send({ error: 'address must be empty for an mxl source', statusCode: 400 });
++        }
++      } else if (body.mxl) {
++        return reply.status(400).send({ error: 'mxl is only valid on an mxl source', statusCode: 400 });
++      }
++      if (effectiveAddress && effectiveStreamType !== 'mxl') {
+         try {
+           if (effectiveStreamType === 'html') {
+             graphicUrl(effectiveAddress);
+@@ -518,6 +555,13 @@ const sourcesRoutes: FastifyPluginAsync = async (fastify) => {
+       // header value onto `authHeaderValueEnc`) and must never land as-is.
+       const { gatewayId: patchGatewayId, auth: patchAuth, ...bodyRest } = body;
+       const updated: SourceDoc = { ...doc, ...bodyRest, ...addressPatch, updatedAt: new Date().toISOString() };
++      // A change of type to or from mxl drops what only the old type had.
++      if (effectiveStreamType === 'mxl') {
++        updated.address = '';
++        delete updated.audioStreamIndex;
++      } else {
++        delete updated.mxl;
++      }
+       if (patchGatewayId === null) {
+         delete updated.gatewayId;
+       } else if (typeof patchGatewayId === 'string') {
+diff --git a/src/server.ts b/src/server.ts
+index 7a640db..6c8f96b 100644
+--- a/src/server.ts
++++ b/src/server.ts
+@@ -40,6 +40,7 @@ import guestsRoutes from './routes/guests.js';
+ import guestPageRoutes from './routes/guest-page.js';
+ import returnsRoutes from './routes/returns.js';
+ import usageRoutes from './routes/usage.js';
++import mxlRoutes from './routes/mxl.js';
+ import controllerWs from './ws/controller.js';
+ import gatewayHeartbeatWs from './ws/gateway-heartbeat.js';
+ 
+@@ -578,6 +579,7 @@ export async function buildServer(opts: BuildServerOptions = {}) {
+   await fastify.register(guestPageRoutes);
+   await fastify.register(returnsRoutes);
+   await fastify.register(usageRoutes);
++  await fastify.register(mxlRoutes);
+   await fastify.register(controllerWs);
+   await fastify.register(gatewayHeartbeatWs);
+ 
+diff --git a/src/services/mxl-activation.ts b/src/services/mxl-activation.ts
+new file mode 100644
+index 0000000..d5d8f01
+--- /dev/null
++++ b/src/services/mxl-activation.ts
+@@ -0,0 +1,47 @@
++import { config } from '../config.js';
++import { getOutputsDb, getSourcesDb } from '../db/index.js';
++import type { OutputDoc, ProductionDoc, SourceDoc } from '../db/types.js';
++import { VIRTUAL_SOURCES } from '../lib/audio-channels.js';
++import { mxlUnavailableReason } from '../lib/mxl.js';
++import { StromClient } from '../lib/strom.js';
++import { getStromToken } from '../lib/strom-token.js';
++
++/**
++ * Why this production cannot be activated for lack of MXL support in Strom, or
++ * null. Strom is only asked when the production uses MXL. Anything that cannot
++ * be read here (a missing document, an unreachable Strom) is left to the
++ * activation itself to report.
++ */
++export async function mxlActivationError(
++  production: Pick<ProductionDoc, 'sources' | 'outputAssignments'>,
++  log: { warn: (obj: unknown, msg: string) => void },
++): Promise<string | null> {
++  const needs = { sources: [] as string[], outputs: [] as string[] };
++  for (const { sourceId } of production.sources ?? []) {
++    if (sourceId in VIRTUAL_SOURCES) continue;
++    try {
++      const source = (await getSourcesDb().get(sourceId)) as unknown as SourceDoc;
++      if (source?.streamType === 'mxl') needs.sources.push(source.name);
++    } catch {
++      // a missing source is left out of the flow
++    }
++  }
++  for (const { outputId } of production.outputAssignments ?? []) {
++    if (outputId === '__whep__') continue;
++    try {
++      const output = (await getOutputsDb().get(outputId)) as unknown as OutputDoc;
++      if (output?.outputType === 'mxl') needs.outputs.push(output.name);
++    } catch {
++      // a missing output is skipped at activation
++    }
++  }
++  if (needs.sources.length === 0 && needs.outputs.length === 0) return null;
++  try {
++    const strom = new StromClient({ baseUrl: config.stromUrl, token: await getStromToken(config.stromToken) });
++    const { blocks } = await strom.blocks.list();
++    return mxlUnavailableReason(blocks, needs);
++  } catch (err) {
++    log.warn({ err }, 'Could not check Strom for MXL support before activation');
++    return null;
++  }
++}
+diff --git a/src/services/mxl-registry.ts b/src/services/mxl-registry.ts
+new file mode 100644
+index 0000000..6f72e07
+--- /dev/null
++++ b/src/services/mxl-registry.ts
+@@ -0,0 +1,20 @@
++import { config } from '../config.js';
++import { listRegistryFlows, type MxlRegistryListing } from '../lib/mxl.js';
++
++/**
++ * The flow registry's listing for deriving health on a read, or null when none
++ * is needed, none is configured, or it cannot be read. Health then reads
++ * `unknown`; a read of sources or outputs never fails over it.
++ */
++export async function currentMxlListing(
++  needed: boolean,
++  log: { warn: (obj: unknown, msg: string) => void },
++): Promise<MxlRegistryListing | null> {
++  if (!needed || !config.mxlFlowRegistryUrl) return null;
++  try {
++    return await listRegistryFlows(config.mxlFlowRegistryUrl);
++  } catch (err) {
++    log.warn({ err }, 'MXL flow registry could not be read');
++    return null;
++  }
++}
+-- 
+2.43.0
+

@@ -5,7 +5,7 @@ registry), WP2 (SCTE-35 over MXL) and WP3 (external encoder worker); the commits
 (`e9b21da`, merged to `main` by pull request 1); WP6 (more than one audio track) was **dropped by the owner on 2026-11-25** (the engine has no multi-audio output). Step 5 is **not finished**: the hour-long Gate A
 run (2026-11-26) met every limit except CPU (1.44 times against 1.25), the 20-minute two-worker run met them all, and the unit, API and front-end tests pass (see
 [Step 5](#step-5-registry-scte-35-over-mxl-and-the-encoder-worker-2026-11-11-to-2026-11-13)). **Step 6 (MXL Fabrics) was skipped by the owner on 2026-11-24.** The OpenLive / Strom
-integration is planned to follow Step 5, on one host, and is not started (see [After Step 5](#after-step-5-openlive-and-strom-integration-one-host)). This page is a summary for the project owner. The detail,
+integration follows Step 5, on one host: its work steps 0 to 3 are done (2026-11-27), steps 4 to 9 are not started (see [After Step 5](#after-step-5-openlive-and-strom-integration-one-host)). This page is a summary for the project owner. The detail,
 the evidence and the numbers sit in [41](doc/codebase/41-mxl-integration.md) (what was built and measured)
 and [42](doc/codebase/42-mxl-implementation-plan.md) (the plan and its steps). Where this page and the source
 disagree, the source wins.
@@ -28,7 +28,7 @@ programs, and **read** MXL flows as an input. Changing the engine is allowed for
 | 4 | **MXL input**: Nandi reads MXL flows as a channel input (`mxl:///<domain>` uri) | **Done** (12 tests; 20-minute and 4-hour soaks; delay learning) |
 | 5 | Flow registry, SCTE-35 over MXL, external encoder worker, failure behaviour | **Mostly built, not finished.** WP4, WP2, WP3, WP5 committed; WP6 (multi-audio) dropped. Gate A: the 1-hour run (1080p25) met every limit **except CPU, 1.44 against 1.25**; the 20-minute two-worker run met all; the `worker/03-cost` runs were within the limit at 1080p25 and **over in 1 of 5 at 720p25** (1.39) |
 | 6 | MXL Fabrics between two hosts | **Skipped** by the owner on 2026-11-24; not to be built |
-| After 5 | OpenLive / Strom (Eyevinn) integration: Strom mixes Nandi's MXL cameras, Nandi encodes the programme | **Steps 0 to 2 done 2026-11-26**: readiness check ([00](doc/integration/00-readiness-check.md)); Strom image with MXL, bit-exact both ways with Nandi ([01](doc/integration/01-strom-image.md)); Strom MXL Input and Output blocks, run in a real flow on the CPU and GPU mixer ([02](doc/integration/02-strom-blocks.md)). One host only |
+| After 5 | OpenLive / Strom (Eyevinn) integration: Strom mixes Nandi's MXL cameras, Nandi encodes the programme | **Steps 0 to 2 done 2026-11-26, step 3 on 2026-11-27**: readiness check ([00](doc/integration/00-readiness-check.md)); Strom image with MXL, bit-exact both ways with Nandi ([01](doc/integration/01-strom-image.md)); Strom MXL Input and Output blocks, run in a real flow with video and audio on the CPU and GPU mixer ([02](doc/integration/02-strom-blocks.md)); MXL sources and outputs in the OpenLive backend, run end to end through its API ([03](doc/integration/03-openlive-backend.md)). One host only |
 
 Test totals on the installed images, as of 2026-11-09 (before Step 5): **41 of 41** MXL tests (9 SDK, 14 source tap, 6 programme, 12 input),
 12 of 12 engine unit tests, 72 of 72 front-end tests, 346 of 346 API tests. (A first full run of the day had one failure that did not come back;
@@ -236,7 +236,7 @@ Order and rules:
 ### After Step 5: OpenLive and Strom integration (one host)
 
 **Follows Step 5. Work steps 0 (readiness check) and 1 (Strom image with MXL, round trips with Nandi: all pass;
-[01](doc/integration/01-strom-image.md)) done 2026-11-26, and step 2 (the Strom blocks, [02](doc/integration/02-strom-blocks.md)) too; step 3 not started.** The owner had deferred it on 2026-11-11 until Step 6 was built, and skipped Step 6 on 2026-11-24. The facts below were
+[01](doc/integration/01-strom-image.md)) done 2026-11-26, and step 2 (the Strom blocks, [02](doc/integration/02-strom-blocks.md)) too; step 3 (OpenLive backend, [03](doc/integration/03-openlive-backend.md)) done 2026-11-27; step 4 not started.** The owner had deferred it on 2026-11-11 until Step 6 was built, and skipped Step 6 on 2026-11-24. The facts below were
 checked on 2026-11-11. The readiness check, [doc/integration/00-readiness-check.md](doc/integration/00-readiness-check.md), re-checked them,
 pinned new upstream commits (Strom `0df2e4b`, OpenLive `31fe60c`, Studio `b42e886`; MXL stays on v1.1.0), and corrected two of them: the upstream
 checkouts had gone and were cloned again, and Strom's mixer also has a CPU compositor that can output `v210` directly. Where the table below
