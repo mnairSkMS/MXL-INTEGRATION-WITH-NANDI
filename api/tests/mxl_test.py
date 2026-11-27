@@ -2,15 +2,18 @@
 
 Each test builds a domain of flow directories in a temporary directory, as MXL v1.1.0 lays them out
 (`<id>.mxl-flow/flow_def.json` and `data`), and a fake /proc/locks, so what a flow reports can be
-asserted exactly. The real layout and the real /proc/locks line were taken from a running writer
+asserted exactly. A writer in another PID namespace, which /proc/locks does not show, is a real flock
+with an empty lock list. The real layout and the real /proc/locks line were taken from a running writer
 (tests/tests/mxl/tap/15-registry runs the engine against real writers).
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import pathlib
+import threading
 
 import pytest
 
@@ -109,10 +112,105 @@ def test_a_flow_whose_writer_is_gone_is_listed_as_not_written(host):
     assert flows[0]["writerActive"] is False
 
 
-def test_writer_activity_is_unknown_when_the_lock_list_cannot_be_read(host):
+def hold_shared_lock(data_file: pathlib.Path) -> int:
+    """What a writer does. Returns the descriptor that holds the lock."""
+    fd = os.open(data_file, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    return fd
+
+
+def writer_can_lock(data_file: pathlib.Path) -> bool:
+    try:
+        os.close(hold_shared_lock(data_file))
+        return True
+    except BlockingIOError:
+        return False
+
+
+def test_a_writer_the_lock_list_does_not_show_is_found(host):
+    """A writer in another container: it holds its lock, and /proc/locks here does not list it."""
+    domain, _ = host
+    flow = make_flow(domain, VIDEO, VIDEO_DEF)
+    fd = hold_shared_lock(flow / "data")
+    try:
+        assert mxl.list_flows()["flows"][0]["writerActive"] is True
+    finally:
+        os.close(fd)
+    assert mxl.list_flows()["flows"][0]["writerActive"] is False
+
+
+def test_the_test_of_a_dead_flow_leaves_no_lock_behind(host):
+    domain, _ = host
+    flow = make_flow(domain, VIDEO, VIDEO_DEF)
+
+    assert mxl.list_flows()["flows"][0]["writerActive"] is False
+    assert writer_can_lock(flow / "data")
+
+
+def test_a_writer_the_lock_list_shows_is_not_tested_with_a_lock(host, monkeypatch):
+    domain, proc = host
+    flow = make_flow(domain, VIDEO, VIDEO_DEF)
+    set_locks(proc, flow / "data")
+
+    def no_lock(*_):
+        raise AssertionError("flock was called")
+
+    monkeypatch.setattr(mxl.fcntl, "flock", no_lock)
+
+    assert mxl.list_flows()["flows"][0]["writerActive"] is True
+
+
+def test_the_lock_list_is_not_needed(host):
     domain, proc = host
     make_flow(domain, VIDEO, VIDEO_DEF)
     (proc / "locks").unlink()
+
+    assert mxl.list_flows()["flows"][0]["writerActive"] is False
+
+
+def test_a_momentary_lock_by_another_tester_is_not_taken_for_a_writer(host, monkeypatch):
+    domain, _ = host
+    make_flow(domain, VIDEO, VIDEO_DEF)
+    real = fcntl.flock
+    refused = []
+
+    def refuse_once(fd, operation):
+        if operation & fcntl.LOCK_EX and not refused:
+            refused.append(True)
+            raise BlockingIOError
+        return real(fd, operation)
+
+    monkeypatch.setattr(mxl.fcntl, "flock", refuse_once)
+
+    assert mxl.list_flows()["flows"][0]["writerActive"] is False
+
+
+def test_requests_at_the_same_time_do_not_take_each_other_for_a_writer(host):
+    domain, _ = host
+    make_flow(domain, VIDEO, VIDEO_DEF)
+    answers = []
+
+    def ask():
+        for _ in range(200):
+            answers.append(mxl.list_flows()["flows"][0]["writerActive"])
+
+    threads = [threading.Thread(target=ask) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert answers == [False] * 1600
+
+
+def test_writer_activity_is_unknown_when_the_data_file_cannot_be_opened(host, monkeypatch):
+    domain, _ = host
+    make_flow(domain, VIDEO, VIDEO_DEF)
+
+    def refuse(*_):
+        raise PermissionError
+
+    monkeypatch.setattr(mxl.os, "open", refuse)
 
     assert mxl.list_flows()["flows"][0]["writerActive"] is None
 

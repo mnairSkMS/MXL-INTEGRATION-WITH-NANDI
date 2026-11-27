@@ -1,0 +1,400 @@
+From 0f822977d7aaa3abe6023e8f8795d2c36b2fb792 Mon Sep 17 00:00:00 2001
+From: mnairSkMS <309693688+mnairSkMS@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 12:28:06 +0530
+Subject: [PATCH] fix(mxl): refuse an output that would write a flow in use
+
+An MXL output that cannot take its flow errors Strom's pipeline, which stops
+the programme on every output while the production still reads active.
+
+Activation is now refused when an output would write a flow that one of the
+production's mxl sources reads (422), or one the flow registry sees a writer
+on already (409).
+---
+ docs/openapi.yaml                        |  6 ++-
+ docs/specs/mxl.md                        | 11 ++++-
+ src/__tests__/flow-generator-mxl.test.ts |  7 +++
+ src/__tests__/mxl-routes.test.ts         | 39 ++++++++++++++++
+ src/__tests__/mxl.test.ts                | 33 +++++++++++++-
+ src/lib/flow-generator.ts                |  7 ++-
+ src/lib/mxl.ts                           | 57 ++++++++++++++++++++++++
+ src/routes/productions.ts                | 15 ++++---
+ src/services/mxl-activation.ts           | 44 +++++++++++++-----
+ 9 files changed, 194 insertions(+), 25 deletions(-)
+
+diff --git a/docs/openapi.yaml b/docs/openapi.yaml
+index 195057b..9c47a8f 100644
+--- a/docs/openapi.yaml
++++ b/docs/openapi.yaml
+@@ -2695,9 +2695,11 @@ paths:
+         '404':
+           description: Not found
+         '409':
+-          description: Already active
++          description: Already active, or an MXL output's flow already has a writer
+         '422':
+-          description: The production uses MXL and this Strom lacks the MXL blocks
++          description: >-
++            The production uses MXL and this Strom lacks the MXL blocks, or an MXL output would write a flow one of
++            its sources reads
+ 
+   /api/v1/mxl/flows:
+     get:
+diff --git a/docs/specs/mxl.md b/docs/specs/mxl.md
+index ee04b16..8931804 100644
+--- a/docs/specs/mxl.md
++++ b/docs/specs/mxl.md
+@@ -33,6 +33,12 @@ Selecting an audio stream, input recording and commentator preview are not avail
+ A flow takes one writer: a second `mxl` output naming the same id is refused (409), and an output on air cannot change
+ its flows.
+ 
++Activation is refused when an output would write a flow that one of the production's `mxl` sources reads (422), or one
++the flow registry sees a writer on already (409). This matters: an MXL output that cannot take its flow errors Strom's
++pipeline, which stops the programme on **every** output, while the production still reads `active`. Without a registry,
++only the first of the two is caught. The block itself is not isolated from the mixer, so other failures of an MXL output
++have not been ruled out to do the same.
++
+ A change of programme resolution or frame rate needs a new activation: the writer cannot change a flow's format.
+ 
+ ## Flow registry
+@@ -46,12 +52,13 @@ A change of programme resolution or frame rate needs a new activation: the write
+ ```
+ 
+ Only `domain`, `available`, `flows[].id` and, for health, `flows[].writerActive` are needed. The registry must answer
+-`writerActive: null` when it cannot tell: a registry that looks for writers in `/proc/locks` sees only processes in its
+-own PID namespace, and would otherwise report a writer in another container as gone.
++`writerActive: null` when it cannot tell. Note that `/proc/locks` shows only processes in the reader's own PID namespace,
++so it alone would report a writer in another container as gone.
+ 
+ - `GET /api/v1/mxl/flows` passes the listing on (`configured: false` without a registry, 502 when it cannot be read).
+ - `health` on an `mxl` source, and `status` of an `mxl` output whose production is live, are `healthy`, `down` or
+   `unknown` from the listing. Without a registry a source reads `unknown` and an output keeps the flow-level status.
++- `healthy` means a process holds the flow for writing. A writer that has stalled still reads `healthy`.
+ - Health is read on request. The WebSocket `PRODUCTION_STATUS` event stays flow-level.
+ 
+ ## What Strom does when a writer stops
+diff --git a/src/__tests__/flow-generator-mxl.test.ts b/src/__tests__/flow-generator-mxl.test.ts
+index 3ae1132..3e4b594 100644
+--- a/src/__tests__/flow-generator-mxl.test.ts
++++ b/src/__tests__/flow-generator-mxl.test.ts
+@@ -143,6 +143,13 @@ describe('activateStromFlow — MXL', () => {
+     expect(strom.flows.create).not.toHaveBeenCalled();
+   });
+ 
++  it('refuses an output that would write a flow a source reads, before creating a flow', async () => {
++    mxlSource('src-cam', { videoFlowId: CAM_V }, 'Cam A');
++    const strom = makeStromClient();
++    await expect(activate(strom, ['src-cam'], [{ ...mxlOutput, mxl: { videoFlowId: CAM_V } }])).rejects.toThrow('source "Cam A" reads');
++    expect(strom.flows.create).not.toHaveBeenCalled();
++  });
++
+   it('does not read the block list for a production without MXL', async () => {
+     const strom = makeStromClient();
+     await activate(strom, ['__test1__']);
+diff --git a/src/__tests__/mxl-routes.test.ts b/src/__tests__/mxl-routes.test.ts
+index 71839f6..472aa7f 100644
+--- a/src/__tests__/mxl-routes.test.ts
++++ b/src/__tests__/mxl-routes.test.ts
+@@ -198,3 +198,42 @@ describe('POST /api/v1/productions/:id/activate with MXL', () => {
+     expect(productions.insert).not.toHaveBeenCalled();
+   });
+ });
++
++describe('POST /api/v1/productions/:id/activate — output flows', () => {
++  const PGM = '11111111-0000-4000-8000-0000000000f0';
++  const production = (sourceId?: string) => ({
++    _id: 'prod-1', type: 'production', name: 'P', status: 'inactive',
++    sources: sourceId ? [{ sourceId, mixerInput: 'video_in_0' }] : [],
++    outputAssignments: [{ outputId: 'output-1' }],
++  });
++  beforeEach(() => {
++    sources.get.mockResolvedValue(sourceDoc());
++    stromBlocks.mockResolvedValue({ blocks: [{ id: 'builtin.mxl_input' }, { id: 'builtin.mxl_output' }] });
++  });
++
++  it('answers 422 when an output would write a flow a source of the production reads', async () => {
++    productions.get.mockResolvedValue(production('src-1'));
++    outputs.get.mockResolvedValue(outputDoc({ mxl: { videoFlowId: V } }));
++    const res = await post('/api/v1/productions/prod-1/activate', {});
++    expect(res.statusCode).toBe(422);
++    expect(res.json().error).toContain('source "Cam A" reads');
++    expect(productions.insert).not.toHaveBeenCalled();
++  });
++
++  it('answers 409 when the registry sees a writer on an output flow', async () => {
++    productions.get.mockResolvedValue(production());
++    outputs.get.mockResolvedValue(outputDoc({ mxl: { videoFlowId: V } }));
++    const res = await post('/api/v1/productions/prod-1/activate', {});
++    expect(res.statusCode).toBe(409);
++    expect(res.json().error).toContain('already has a writer');
++    expect(productions.insert).not.toHaveBeenCalled();
++  });
++
++  it('goes on when the output flow has no writer', async () => {
++    productions.get.mockResolvedValue(production());
++    productions.insert.mockResolvedValue({ ok: true, rev: '2-b' });
++    outputs.get.mockResolvedValue(outputDoc({ mxl: { videoFlowId: PGM } }));
++    const res = await post('/api/v1/productions/prod-1/activate', {});
++    expect(res.statusCode).toBe(200);
++  });
++});
+diff --git a/src/__tests__/mxl.test.ts b/src/__tests__/mxl.test.ts
+index cc035eb..6a376b0 100644
+--- a/src/__tests__/mxl.test.ts
++++ b/src/__tests__/mxl.test.ts
+@@ -6,7 +6,7 @@
+ import { describe, it, expect, vi } from 'vitest';
+ import {
+   MxlOutputInput, MxlSourceInput, mxlBlockProperties, mxlFlowsHealth, mxlUnavailableReason,
+-  listRegistryFlows, type MxlRegistryListing,
++  listRegistryFlows, mxlOutputFlowWritten, mxlOutputOverSource, type MxlRegistryListing,
+ } from '../lib/mxl.js';
+ 
+ const V = '11111111-0000-4000-8000-00000000000a';
+@@ -87,6 +87,37 @@ describe('mxlFlowsHealth', () => {
+   });
+ });
+ 
++describe('flows an output must not take', () => {
++  const source = { name: 'Cam A', mxl: { videoFlowId: V, audioFlowId: A } };
++
++  it('names the source whose flow an output would write', () => {
++    expect(mxlOutputOverSource([source], [{ name: 'PGM', mxl: { videoFlowId: V } }])).toContain('source "Cam A" reads');
++    expect(mxlOutputOverSource([source], [{ name: 'PGM', mxl: { audioFlowId: V } }])).not.toBeNull();
++  });
++
++  it('allows other flows, and the same id in another domain', () => {
++    const other = '11111111-0000-4000-8000-0000000000f0';
++    expect(mxlOutputOverSource([source], [{ name: 'PGM', mxl: { videoFlowId: other } }])).toBeNull();
++    expect(mxlOutputOverSource(
++      [{ name: 'Cam A', mxl: { videoFlowId: V, domain: '/run/a' } }],
++      [{ name: 'PGM', mxl: { videoFlowId: V, domain: '/run/b' } }],
++    )).toBeNull();
++  });
++
++  const listing = (writerActive: boolean | null): MxlRegistryListing => ({
++    domain: '/run/mxl', available: true, flows: [{ id: V, writerActive }],
++  });
++  const output = [{ name: 'PGM', mxl: { videoFlowId: V } }];
++
++  it('refuses a flow the registry sees written, and nothing it cannot tell', () => {
++    expect(mxlOutputFlowWritten(output, listing(true))).toContain('already has a writer');
++    expect(mxlOutputFlowWritten(output, listing(false))).toBeNull();
++    expect(mxlOutputFlowWritten(output, listing(null))).toBeNull();
++    expect(mxlOutputFlowWritten(output, null)).toBeNull();
++    expect(mxlOutputFlowWritten([{ name: 'PGM', mxl: { videoFlowId: V, domain: '/run/other' } }], listing(true))).toBeNull();
++  });
++});
++
+ describe('listRegistryFlows', () => {
+   it('reads GET {base}/mxl/flows', async () => {
+     const fetchMock = vi.fn().mockResolvedValue(
+diff --git a/src/lib/flow-generator.ts b/src/lib/flow-generator.ts
+index 2004547..83daebf 100644
+--- a/src/lib/flow-generator.ts
++++ b/src/lib/flow-generator.ts
+@@ -11,7 +11,7 @@ import { DEFAULT_FLOW, type FlowTopology } from './default-flow.js';
+ import { decryptAddressPassphrase } from './srt-passphrase-crypto.js';
+ import { decryptStreamKey } from './rtmp-credentials-crypto.js';
+ import { composeRtmpUrl } from './rtmp.js';
+-import { MXL_INPUT_BLOCK, MXL_OUTPUT_BLOCK, mxlBlockProperties, mxlUnavailableReason } from './mxl.js';
++import { MXL_INPUT_BLOCK, MXL_OUTPUT_BLOCK, mxlBlockProperties, mxlOutputOverSource, mxlUnavailableReason } from './mxl.js';
+ import { safeFlowProjection } from './log-redact.js';
+ import { VIRTUAL_SOURCES, assignAudioChannels } from './audio-channels.js';
+ import { assignReturnBuses, returnSendMatrix } from './return-feeds.js';
+@@ -315,6 +315,11 @@ export async function activateStromFlow(
+       .map((s) => s.name),
+     outputs: (outputDocs ?? []).filter((o) => o.outputType === 'mxl').map((o) => o.name),
+   };
++  const mxlClash = mxlOutputOverSource(
++    liveAssignments.map((a) => sourceMap.get(a.sourceId)).filter((s): s is SourceDoc => s?.streamType === 'mxl'),
++    (outputDocs ?? []).filter((o) => o.outputType === 'mxl'),
++  );
++  if (mxlClash) throw new Error(mxlClash);
+   if (mxlNeeds.sources.length > 0 || mxlNeeds.outputs.length > 0) {
+     const unavailable = mxlUnavailableReason(await getStromBlocks(), mxlNeeds);
+     if (unavailable) throw new Error(unavailable);
+diff --git a/src/lib/mxl.ts b/src/lib/mxl.ts
+index 915b3f5..1d1e053 100644
+--- a/src/lib/mxl.ts
++++ b/src/lib/mxl.ts
+@@ -96,6 +96,63 @@ export function mxlUnavailableReason(
+   );
+ }
+ 
++// --------------- Flows an output must not take ---------------
++
++/** A source or output document, as far as its flows go. */
++export interface NamedMxlFlows {
++  name: string;
++  mxl?: MxlFlows;
++}
++
++const flowIdsOf = (flows: MxlFlows): string[] =>
++  [flows.videoFlowId, flows.audioFlowId].filter((id): id is string => !!id);
++
++/** Two named domains that differ hold different flows; an unnamed one may be either. */
++const domainsDiffer = (a: string | undefined, b: string | undefined): boolean =>
++  !!a && !!b && a.replace(/\/+$/, '') !== b.replace(/\/+$/, '');
++
++/**
++ * Why an output may not write its flows because a source of the same production
++ * reads one of them, or null. An output writing onto a flow that is being
++ * written stops Strom's whole programme, not just that output.
++ */
++export function mxlOutputOverSource(
++  sources: readonly NamedMxlFlows[],
++  outputs: readonly NamedMxlFlows[],
++): string | null {
++  for (const output of outputs) {
++    for (const id of output.mxl ? flowIdsOf(output.mxl) : []) {
++      const source = sources.find(
++        (s) => s.mxl && !domainsDiffer(s.mxl.domain, output.mxl!.domain) && flowIdsOf(s.mxl).includes(id),
++      );
++      if (source) {
++        return `MXL output "${output.name}" would write flow ${id}, which source "${source.name}" reads. Give the output its own flow ids.`;
++      }
++    }
++  }
++  return null;
++}
++
++/**
++ * Why an output may not write its flows because the registry sees a writer on
++ * one of them already, or null. A registry that cannot tell refuses nothing.
++ */
++export function mxlOutputFlowWritten(
++  outputs: readonly NamedMxlFlows[],
++  listing: MxlRegistryListing | null,
++): string | null {
++  if (!listing?.available) return null;
++  for (const output of outputs) {
++    if (!output.mxl || domainsDiffer(output.mxl.domain, listing.domain)) continue;
++    for (const id of flowIdsOf(output.mxl)) {
++      if (listing.flows.some((f) => f.id.toLowerCase() === id && f.writerActive === true)) {
++        return `MXL output "${output.name}" would write flow ${id}, which already has a writer. Stop that writer, or give the output its own flow ids.`;
++      }
++    }
++  }
++  return null;
++}
++
+ // --------------- Flow registry ---------------
+ 
+ const RegistryFlow = z.object({
+diff --git a/src/routes/productions.ts b/src/routes/productions.ts
+index af5c0fb..a059b6d 100644
+--- a/src/routes/productions.ts
++++ b/src/routes/productions.ts
+@@ -10,7 +10,7 @@ import { StromClient, StromClientError } from '../lib/strom.js';
+ import { getStromToken } from '../lib/strom-token.js';
+ import { stromBrowserBaseUrl } from '../lib/strom-public-url.js';
+ import { activateStromFlow, deactivateStromFlow } from '../lib/flow-generator.js';
+-import { mxlActivationError } from '../services/mxl-activation.js';
++import { mxlActivationRefusal } from '../services/mxl-activation.js';
+ import { expandToStoredPadIndex } from '../lib/mixer-input-map.js';
+ import { PREVIEW_STREAM_TYPES } from '../lib/commentator-preview.js';
+ import { setTally, broadcast, getSubscriberCount, getWatcherCount } from '../services/tally.service.js';
+@@ -1545,12 +1545,13 @@ const productionsRoutes: FastifyPluginAsync = async (fastify) => {
+         }
+       }
+ 
+-      // Guard: an MXL source or output needs a Strom with the MXL blocks. Said
+-      // here, where the operator sees it; a failed activation only resets the
+-      // production to inactive.
+-      const mxlError = await mxlActivationError(doc, req.log);
+-      if (mxlError) {
+-        return reply.status(422).send({ error: mxlError, statusCode: 422 });
++      // Guard: MXL outputs must not take a flow that is read or written
++      // elsewhere, and MXL needs a Strom with the blocks. Said here, where the
++      // operator sees it: a failed activation only resets the production to
++      // inactive, and a flow clash would not even do that.
++      const mxlRefusal = await mxlActivationRefusal(doc, req.log);
++      if (mxlRefusal) {
++        return reply.status(mxlRefusal.statusCode).send({ error: mxlRefusal.error, statusCode: mxlRefusal.statusCode });
+       }
+ 
+       // Resolve the public base URL for WHIP callback URLs BEFORE mutating any
+diff --git a/src/services/mxl-activation.ts b/src/services/mxl-activation.ts
+index d5d8f01..7271bae 100644
+--- a/src/services/mxl-activation.ts
++++ b/src/services/mxl-activation.ts
+@@ -2,44 +2,64 @@ import { config } from '../config.js';
+ import { getOutputsDb, getSourcesDb } from '../db/index.js';
+ import type { OutputDoc, ProductionDoc, SourceDoc } from '../db/types.js';
+ import { VIRTUAL_SOURCES } from '../lib/audio-channels.js';
+-import { mxlUnavailableReason } from '../lib/mxl.js';
++import { mxlOutputFlowWritten, mxlOutputOverSource, mxlUnavailableReason } from '../lib/mxl.js';
+ import { StromClient } from '../lib/strom.js';
+ import { getStromToken } from '../lib/strom-token.js';
++import { currentMxlListing } from './mxl-registry.js';
++
++export interface MxlActivationRefusal {
++  statusCode: 409 | 422;
++  error: string;
++}
+ 
+ /**
+- * Why this production cannot be activated for lack of MXL support in Strom, or
+- * null. Strom is only asked when the production uses MXL. Anything that cannot
+- * be read here (a missing document, an unreachable Strom) is left to the
+- * activation itself to report.
++ * Why this production must not be activated for an MXL reason, or null:
++ *  - 422: an output would write a flow one of the production's sources reads;
++ *  - 409: the flow registry sees a writer on an output's flow already;
++ *  - 422: Strom lacks the MXL blocks.
++ * Strom and the registry are only asked when the production uses MXL. Anything
++ * that cannot be read here (a missing document, an unreachable Strom or
++ * registry) refuses nothing and is left to the activation itself to report.
+  */
+-export async function mxlActivationError(
++export async function mxlActivationRefusal(
+   production: Pick<ProductionDoc, 'sources' | 'outputAssignments'>,
+   log: { warn: (obj: unknown, msg: string) => void },
+-): Promise<string | null> {
+-  const needs = { sources: [] as string[], outputs: [] as string[] };
++): Promise<MxlActivationRefusal | null> {
++  const sources: SourceDoc[] = [];
+   for (const { sourceId } of production.sources ?? []) {
+     if (sourceId in VIRTUAL_SOURCES) continue;
+     try {
+       const source = (await getSourcesDb().get(sourceId)) as unknown as SourceDoc;
+-      if (source?.streamType === 'mxl') needs.sources.push(source.name);
++      if (source?.streamType === 'mxl') sources.push(source);
+     } catch {
+       // a missing source is left out of the flow
+     }
+   }
++  const outputs: OutputDoc[] = [];
+   for (const { outputId } of production.outputAssignments ?? []) {
+     if (outputId === '__whep__') continue;
+     try {
+       const output = (await getOutputsDb().get(outputId)) as unknown as OutputDoc;
+-      if (output?.outputType === 'mxl') needs.outputs.push(output.name);
++      if (output?.outputType === 'mxl') outputs.push(output);
+     } catch {
+       // a missing output is skipped at activation
+     }
+   }
+-  if (needs.sources.length === 0 && needs.outputs.length === 0) return null;
++  if (sources.length === 0 && outputs.length === 0) return null;
++
++  const clash = mxlOutputOverSource(sources, outputs);
++  if (clash) return { statusCode: 422, error: clash };
++  const written = mxlOutputFlowWritten(outputs, await currentMxlListing(outputs.length > 0, log));
++  if (written) return { statusCode: 409, error: written };
++
+   try {
+     const strom = new StromClient({ baseUrl: config.stromUrl, token: await getStromToken(config.stromToken) });
+     const { blocks } = await strom.blocks.list();
+-    return mxlUnavailableReason(blocks, needs);
++    const missing = mxlUnavailableReason(blocks, {
++      sources: sources.map((s) => s.name),
++      outputs: outputs.map((o) => o.name),
++    });
++    return missing ? { statusCode: 422, error: missing } : null;
+   } catch (err) {
+     log.warn({ err }, 'Could not check Strom for MXL support before activation');
+     return null;
+-- 
+2.43.0
+

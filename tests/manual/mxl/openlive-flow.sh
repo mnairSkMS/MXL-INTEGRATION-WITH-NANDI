@@ -9,11 +9,13 @@
 #
 # run: sources, an MXL output and a production are created; the flow registry sees the cameras; the production
 # activates; the programme flow carries camera A's picture and both cameras' sound; the output reads healthy; a camera
-# whose writer dies reads down and comes back; deactivate, then activate again onto the same programme flows.
+# whose writer dies reads down and comes back; deactivate, then activate again at once onto the same programme flows.
+# Productions whose output would write a camera's flow are refused: one of its own source (422), and one that is not
+# in the production but is being written (409), and the camera and the running programme are left alone.
 # noblocks: against a Strom without the MXL blocks, activation is refused with 422 naming them.
 #
-# The registry is the engine API's own flow listing (api/src/transcoder_api/services/mxl.py) behind a few lines of HTTP.
-# It runs with --pid=host: it finds writers in /proc/locks, which only shows locks of processes it can see.
+# The registry is the engine API's own flow listing (api/src/transcoder_api/services/mxl.py) behind a few lines of HTTP,
+# in a container of its own: it has to find writers that /proc/locks does not show it.
 
 MODE="${1:-run}"
 NANDI="${NANDI_IMAGE:-utpl/transcoder-test:mxl}"
@@ -68,7 +70,7 @@ CONTAINERS+=("couch-$$")
 GPU_ARGS=(); [ "$STROM_GPU" = 1 ] && GPU_ARGS=(--gpus all)
 docker run -d --name "strom-$$" "${GPU_ARGS[@]}" --network "$NET" --network-alias strom -v "$VOL:/run/mxl" "$STROM" > /dev/null || exit 1
 CONTAINERS+=("strom-$$")
-docker run -d --name "registry-$$" --network "$NET" --network-alias registry --pid=host --user 1000:1000 -v "$VOL:/run/mxl:ro" \
+docker run -d --name "registry-$$" --network "$NET" --network-alias registry --user 1000:1000 -v "$VOL:/run/mxl:ro" \
     -v "$ROOT/api/src/transcoder_api/services:/svc:ro" --entrypoint python3 "$NANDI" -c '
 import json, sys, http.server
 sys.path.insert(0, "/svc")
@@ -163,6 +165,22 @@ warnings=$(echo "$BODY" | json '[w["type"] for w in d.get("activationWarnings") 
 check_programme "first activation"
 got=$(wait_for 10 healthy output_status) && ok "the MXL output reads healthy" || fail "the MXL output reads '$got'"
 
+# --- outputs that would write a camera's flow ---------------------------------------------------------------------------
+refused() {  # refused <what> <expected code> <expected words> <camera video flow for the output> <source id>
+    local out prod
+    out=$(create /outputs "{\"name\":\"Wrong\",\"outputType\":\"mxl\",\"mxl\":{\"videoFlowId\":\"$4\"}}") || exit 1
+    prod=$(create /productions '{"name":"wrong"}') || exit 1
+    create "/productions/$prod/sources" "{\"sourceId\":\"$5\",\"mixerInput\":\"video_in_0\"}" > /dev/null || exit 1
+    create "/productions/$prod/outputs" "{\"outputId\":\"$out\"}" > /dev/null || exit 1
+    call POST "/productions/$prod/activate"
+    error=$(echo "$BODY" | json 'd["error"]')
+    [ "$CODE" = "$2" ] && [[ "$error" == *"$3"* ]] && ok "$1: refused ($2): $error" || fail "$1: HTTP $CODE ${BODY:0:300}"
+    call DELETE "/outputs/$out"
+}
+refused "output on its own source's flow" 422 "which source" $CAM_A "$SRC_A"
+refused "output on a running camera that is not a source of it" 409 "already has a writer" $CAM_B "$SRC_A"
+check_audio "the running programme afterwards" still yes
+
 docker kill "cam-a-$$" > /dev/null
 got=$(wait_for 10 down health "$SRC_A") && ok "Cam A's writer killed: the source reads down" || fail "dead camera reads '$got'"
 docker rm "cam-a-$$" > /dev/null
@@ -174,6 +192,8 @@ check_audio "programme audio after Cam A returned" after yes
 call POST "/productions/$PROD/deactivate"
 [ "$CODE" = 200 ] && ok "deactivated" || fail "deactivate: HTTP $CODE ${BODY:0:200}"
 got=$(wait_for 10 down output_status) && ok "the MXL output reads down" || fail "the MXL output reads '$got' after deactivate"
+activate || exit 1
+call POST "/productions/$PROD/deactivate"
 activate || exit 1
 check_programme "second activation"
 note "Strom: $(docker stats --no-stream --format '{{.CPUPerc}} CPU, {{.MemUsage}}' "strom-$$")"

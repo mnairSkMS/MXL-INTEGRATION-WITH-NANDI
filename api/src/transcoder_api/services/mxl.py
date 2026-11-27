@@ -5,12 +5,16 @@ There is no registry process. MXL v1.1.0 keeps one directory per flow in the dom
 beside its data file, so everything here is read from those files. The API needs no MXL library.
 
 A flow is "written" while a process holds a shared advisory lock (flock) on the flow's data file;
-the writer takes it when it creates the flow, and the lock goes when the writer exits or dies. MXL
-tests it by taking an exclusive lock for an instant, which could make a writer that is just being
-created fail to take its own. This module does not do that: it reads /proc/locks, which lists the
-locks and the inode they are on, and compares the data file's inode. It cannot disturb a writer, at
-the price of needing a readable /proc/locks; without one `writerActive` is null ("unknown").
+the writer takes it when it creates the flow, and the lock goes when the writer exits or dies.
 A reader holds no lock, so an unread flow and a read flow look the same.
+
+The lock is looked for in two steps. /proc/locks lists locks and the inode they are on, and reading
+it disturbs nothing, but it shows only processes in the reader's own PID namespace: a writer in
+another container is not in it. So a flow not found there is tested as MXL's own isFlowActive tests
+it, by asking for an exclusive lock without waiting. Against a live writer the request fails and
+takes nothing. Against a flow with no writer it succeeds and the lock is released at once. A writer
+takes its lock without waiting too, so one that takes over such a flow in that instant would fail to
+start; a new flow is not exposed, because MXL locks it before it appears under its flow id.
 
 A flow whose writer is gone stays in the domain until something removes it (the engine does it
 when it starts), so the list shows it with `writerActive: false`.
@@ -18,11 +22,14 @@ when it starts), so the list shows it with `writerActive: false`.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
 import pathlib
 import re
+import threading
+import time
 from typing import Any, Optional
 
 log = logging.getLogger(__name__)
@@ -33,6 +40,13 @@ PROC_ROOT = pathlib.Path("/proc")
 FLOW_SUFFIX = ".mxl-flow"
 DESCRIPTOR_FILE = "flow_def.json"
 DATA_FILE = "data"
+
+# One lock test at a time in this process: two requests testing the same dead flow at once would
+# each take the other for its writer.
+_probe_lock = threading.Lock()
+# How long a refused test waits before it asks once more: another process testing the same flow
+# (mxl-info, a second API) holds its lock only for an instant, a writer for as long as it lives.
+PROBE_RETRY_SECONDS = 0.001
 
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 GROUP_HINT = "urn:x-nmos:tag:grouphint/v1.0"
@@ -72,6 +86,41 @@ def _locked_inodes() -> Optional[set[tuple[int, int]]]:
 def _device_id(st_dev: int) -> int:
     """The kernel's (major << 8 | minor) form of a stat() st_dev, which /proc/locks uses for small numbers."""
     return (os.major(st_dev) << 8) | os.minor(st_dev)
+
+
+def _lock_is_held(data_file: pathlib.Path) -> Optional[bool]:
+    """Whether a lock is held on the file, by asking for an exclusive one; None when it cannot be asked."""
+    try:
+        fd = os.open(data_file, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        with _probe_lock:
+            for attempt in (1, 2):
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    if attempt == 1:
+                        time.sleep(PROBE_RETRY_SECONDS)
+                        continue
+                    return True
+                except OSError:
+                    return None
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                return False
+        return None
+    finally:
+        os.close(fd)
+
+
+def _writer_active(data_file: pathlib.Path, locked: Optional[set[tuple[int, int]]]) -> Optional[bool]:
+    try:
+        st = data_file.stat()
+    except OSError:
+        return None
+    if locked is not None and (_device_id(st.st_dev), st.st_ino) in locked:
+        return True
+    return _lock_is_held(data_file)
 
 
 def _describe(definition: dict[str, Any]) -> dict[str, Any]:
@@ -141,11 +190,7 @@ def list_flows(domain: Optional[pathlib.Path] = None) -> dict[str, Any]:
         except (OSError, ValueError) as exc:
             flow["error"] = f"no readable flow description: {exc}"
 
-        try:
-            st = (entry / DATA_FILE).stat()
-            flow["writerActive"] = None if locked is None else (_device_id(st.st_dev), st.st_ino) in locked
-        except OSError:
-            flow["writerActive"] = None
+        flow["writerActive"] = _writer_active(entry / DATA_FILE, locked)
 
         flows.append(flow)
 

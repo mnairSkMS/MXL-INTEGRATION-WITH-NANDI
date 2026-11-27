@@ -716,10 +716,10 @@ needs the signing private key, which belongs on the vendor side, not on an appli
 
 `GET /mxl/flows` (`routers/mxl.py`, `services/mxl.py`) lists the flows in the MXL domain: the directory named by `MXL_DOMAIN`
 (default `/run/mxl`, the Compose `mxl-domain` volume). It reads each `<flow id>.mxl-flow/flow_def.json` and needs no MXL library.
-`writerActive` says whether a process holds the flow's data file: it is read from `/proc/locks` and never takes a lock, so polling
-cannot disturb a writer (MXL's own check takes an exclusive lock for an instant). It is `null` when `/proc/locks` cannot be read.
-**It is only right for writers in the API's PID namespace:** for a live writer in another container it is `false`, not `null`
-([known gap](27-known-gaps-contradictions-and-remediation.md#openlive--strom-findings-2026-11-27)).
+`writerActive` says whether a process holds the flow's data file. A writer listed in `/proc/locks` is found without touching the
+flow. `/proc/locks` shows only the API's own PID namespace, so any other flow is tested as MXL tests it, with an exclusive lock
+taken without waiting and released at once; the one risk and its measurement are in [41](41-mxl-integration.md#flow-registry-step-5-wp4).
+It is `null` when the flow's data file cannot be opened or locked.
 A flow whose writer is gone stays listed with `writerActive: false` until something cleans it up. A flow with no readable
 description is listed with an `error`. A missing or unreadable domain answers 200 with `available: false` and an `error`, because
 a deployment without MXL is a normal one. Read-only; no authentication, like the rest of this API. Facts and limits: [41](41-mxl-integration.md#flow-registry-step-5-wp4).

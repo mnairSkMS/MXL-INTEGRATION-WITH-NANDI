@@ -7,7 +7,7 @@ OpenLive backend, flow generation, flow discovery and health. Pins as in [00-rea
 
 **Result:** with only OpenLive's REST API, two Nandi cameras in MXL are assigned to a production with an MXL output, the production activates,
 and the programme flow carries camera A's picture and both cameras' sound, on the CPU and on the GPU compositor. Typecheck, build and all
-OpenLive tests pass (2313 tests in 190 files; 42 of them new).
+OpenLive tests pass (2320 tests in 190 files; 49 of them new).
 
 ## Where the code is
 
@@ -22,6 +22,7 @@ A patch on open-live `31fe60c`: [docker/openlive-mxl/patches/](../../docker/open
 |---|---|
 | Source | `streamType: 'mxl'`, empty `address`, `mxl: { videoFlowId?, audioFlowId?, domain?, delayMs? }` |
 | Output | `outputType: 'mxl'`, `mxl: { videoFlowId?, audioFlowId?, domain? }`; a flow another MXL output writes is refused (409) |
+| Activation | refused when an output would write a flow a source of the production reads (422), or one the registry sees written (409) |
 | Flow | `builtin.mxl_input` → time offset → vision mixer and audio mixer, as other sources; black or silence for a missing half; `pgm_out` and `main_out` → `builtin.mxl_output`, no encoder |
 | Strom without the blocks | activation refused with 422 naming the block and what needs it; the production stays inactive |
 | Discovery | `GET /api/v1/mxl/flows`, from `MXL_FLOW_REGISTRY_URL` (here the Step 5 `GET /mxl/flows`) |
@@ -35,30 +36,41 @@ OpenLive backend, Strom and the registry's listing, driven through OpenLive's AP
 
 | Run | Result | Strom CPU while running |
 |---|---|---|
-| CPU compositor | all checks pass | 548 % |
-| GPU (`STROM_GPU=1`) | all checks pass | 192 % |
+| CPU compositor | all checks pass | 572 % |
+| GPU (`STROM_GPU=1`) | all checks pass | 189 % |
 | `noblocks` (the step 1 Strom image) | 422, production stays inactive | — |
 
 The checks: discovery and source health; activation with no warnings; programme picture and 3 s of programme audio (both tones at their
-levels, no break); output healthy; camera A's writer killed (source `down`) and restarted (`healthy`, sound back); deactivate (output
-`down`); activate again onto the same programme flows. The CPU figures are one sample each and include OpenLive's usual encoders and
+levels, no break); output healthy; both clash cases refused and the running programme unaffected; camera A's writer killed (source `down`) and restarted (`healthy`, sound back); deactivate (output
+`down`); activate again, and once more at once, onto the same programme flows. The CPU figures are one sample each and include OpenLive's usual encoders and
 multiview.
 
 A Strom with no SRT port pool answers OpenLive's port reservation with 503, which OpenLive handles by going without; the script ignores that
 one `ERROR` line.
 
-## Found: the registry cannot see writers in other containers
+## Found and fixed: the registry could not see writers in other containers
 
-`GET /mxl/flows` decides `writerActive` from `/proc/locks`, which lists only locks of processes in the reader's PID namespace. For a live
-writer in another container it answers `false`, not `null` (measured; with `--pid=host`, or in the writer's container, it answers `true`).
-The current Compose stack is not affected, because the API and the engine share a container. With Strom and cameras in other containers,
-OpenLive would show healthy flows as `down`. The check runs the listing with `--pid=host`. **The fix is open** and has to be decided before
-the step 6 stack ([27](../codebase/27-known-gaps-contradictions-and-remediation.md#openlive--strom-findings-2026-11-27)).
+`GET /mxl/flows` decided `writerActive` from `/proc/locks`, which lists only locks of processes in the reader's PID namespace, so a live
+writer in another container read `false`. It now also tests the lock itself ([41](../codebase/41-mxl-integration.md#flow-registry-step-5-wp4)).
+The check runs the listing in a container of its own.
+
+## Found and guarded: a clashing output stops the whole programme
+
+Probing after the first commit: an output given a running camera's flow id was accepted, Strom's pipeline errored, programme video stopped
+on every output tried, and OpenLive still read `active` and `healthy`. Activation now refuses both clashes. The cause inside Strom, a
+failing MXL Output taking the programme with it, is **open**
+([27](../codebase/27-known-gaps-contradictions-and-remediation.md#openlive--strom-findings-2026-11-27)).
+
+## Also run for real after the first commit
+
+Sources with only video or only audio (silence and black filled in); a camera that starts after activation (it joins); reactivation at
+another programme resolution (the flow is recreated at the new size); 1080p25 with the default input delay on CPU and GPU (two reads of 150
+programme frames with none repeated, audio unbroken; Strom 851 % CPU on the CPU compositor, 190 % with the GPU, one sample each).
+These were one-off probes and are not in the script.
 
 ## Open
 
 - Switching (CUT, AUTO) over MXL has not been run: the check sees only the first source on programme. That is step 7.
-- Not checked: more than two cameras, audio other than stereo, a source with only video or only audio in a real flow (unit tested), and
-  audio against video timing.
-- OpenLive takes no action when a source's writer stops. No failure policy is decided.
+- Not checked: more than two cameras, audio other than stereo, and audio against video timing.
+- OpenLive takes no action when a source's writer stops, and `healthy` does not show a stalled writer. No failure policy is decided.
 - Next: step 4, the OpenLive Studio side.

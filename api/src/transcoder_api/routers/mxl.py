@@ -17,7 +17,7 @@ async def get_flows() -> dict[str, Any]:
     """The flows in the MXL domain, each with its format, size or channels, rate, label and whether a writer holds it.
 
     The domain is read from the files in it, with no MXL library. `writerActive` is null when the
-    kernel's lock list cannot be read. A domain that does not exist or cannot be read gives
+    flow's data file cannot be opened or locked. A domain that does not exist or cannot be read gives
     `available: false` and an `error`, not an HTTP error: a deployment without MXL is a normal one.
     """
     return await asyncio.to_thread(mxl_service.list_flows)
