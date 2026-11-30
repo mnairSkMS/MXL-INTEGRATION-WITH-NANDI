@@ -1,0 +1,1507 @@
+From 30e7d65cdb4351a4996d5928d7c22de3b661d7d7 Mon Sep 17 00:00:00 2001
+From: mnairSkMS <309693688+mnairSkMS@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 18:08:55 +0530
+Subject: [PATCH] feat(studio): MXL sources and outputs
+
+New Source and New Output take the MXL type: a video flow and an audio flow
+(at least one), an optional domain, and for a source an optional delay. The
+flow fields suggest the flows that GET /api/v1/mxl/flows lists, by kind, and
+say when a flow is not on the host, is of the other kind or has no writer.
+Without a flow list the ids are typed; an output can make new ids.
+
+Rows show the flows, the domain and the delay, and a health badge (HEALTHY,
+DOWN, UNKNOWN, DEGRADED). The list is read again after an MXL source is
+created so the badge shows at once. Edit takes the same fields; a refusal from
+the backend stays in the dialog.
+
+Needs an open-live backend with the mxl source and output types.
+---
+ src/components/ui/MxlFlowFields.tsx           | 159 ++++++++++++
+ src/components/ui/MxlHealth.tsx               |  14 +
+ src/lib/api.ts                                |  65 ++++-
+ src/lib/mxl.test.ts                           | 149 +++++++++++
+ src/lib/mxl.ts                                | 171 ++++++++++++
+ src/pages/SetupPage/OutputsPanel.mxl.test.tsx | 146 +++++++++++
+ src/pages/SetupPage/OutputsPanel.tsx          |  58 ++++-
+ src/pages/SetupPage/ProductionsPanel.tsx      |   4 +-
+ src/pages/SetupPage/SourcesPanel.mxl.test.tsx | 243 ++++++++++++++++++
+ src/pages/SetupPage/SourcesPanel.tsx          |  73 +++++-
+ src/store/sources.store.ts                    |  12 +-
+ 11 files changed, 1081 insertions(+), 13 deletions(-)
+ create mode 100644 src/components/ui/MxlFlowFields.tsx
+ create mode 100644 src/components/ui/MxlHealth.tsx
+ create mode 100644 src/lib/mxl.test.ts
+ create mode 100644 src/lib/mxl.ts
+ create mode 100644 src/pages/SetupPage/OutputsPanel.mxl.test.tsx
+ create mode 100644 src/pages/SetupPage/SourcesPanel.mxl.test.tsx
+
+diff --git a/src/components/ui/MxlFlowFields.tsx b/src/components/ui/MxlFlowFields.tsx
+new file mode 100644
+index 0000000..d2dc3b2
+--- /dev/null
++++ b/src/components/ui/MxlFlowFields.tsx
+@@ -0,0 +1,159 @@
++import { useEffect, useId, useState } from 'react'
++import { mxlApi, type MxlFlowListing } from '@/lib/api'
++import {
++  MXL_DELAY_MAX_MS,
++  flowHint,
++  flowLabel,
++  flowsOfKind,
++  newFlowId,
++  type MxlFormValues,
++} from '@/lib/mxl'
++import { Button } from '@/components/ui/Button'
++import { inputCls, labelCls } from '@/components/ui/SrtDirectionFields'
++
++interface Props {
++  /** A source reads flows that already exist; an output writes flows whose ids the operator chooses. */
++  kind: 'source' | 'output'
++  value: MxlFormValues
++  onChange: (value: MxlFormValues) => void
++  /** The reason the form was refused, shown under the fields. */
++  error?: string | null
++  disabled?: boolean
++}
++
++type Listing = MxlFlowListing | 'error' | null
++
++/**
++ * The flows of an `mxl` source or output (open-live `docs/specs/mxl.md`).
++ *
++ * The backend lists the flows on the host when it has a flow registry; the ids
++ * of the listed flows are offered as suggestions. Without a registry, or when
++ * it cannot be read, the ids are typed in. Nothing here reads media: Studio only
++ * names flows, Strom does the rest.
++ */
++export function MxlFlowFields({ kind, value, onChange, error, disabled }: Props) {
++  const [listing, setListing] = useState<Listing>(null)
++  const listId = useId()
++
++  useEffect(() => {
++    let cancelled = false
++    mxlApi.flows().then(
++      (res) => { if (!cancelled) setListing(res) },
++      () => { if (!cancelled) setListing('error') },
++    )
++    return () => { cancelled = true }
++  }, [])
++
++  const loaded = typeof listing === 'object' && listing !== null ? listing : null
++  const set = (patch: Partial<MxlFormValues>) => onChange({ ...value, ...patch })
++  const isSource = kind === 'source'
++
++  const note =
++    listing === 'error' ? 'The list of flows could not be read; type the flow ids.'
++    : loaded && !loaded.configured ? 'This server has no flow list; type the flow ids.'
++    : loaded && !loaded.available ? 'The flow list is not available now; type the flow ids.'
++    : loaded && loaded.flows.length === 0 && isSource ? 'No flows are on the host yet. Start the camera channels first, or type the flow ids.'
++    : null
++
++  function flowField(which: 'video' | 'audio') {
++    const field = which === 'video' ? 'videoFlowId' : 'audioFlowId'
++    const id = value[field]
++    const options = flowsOfKind(loaded, which)
++    const hint = isSource ? flowHint(loaded, id, which) : null
++    const inputId = `mxl-${kind}-${which}`
++    return (
++      <div>
++        <label className={labelCls} htmlFor={inputId}>
++          {which === 'video' ? 'Video flow' : 'Audio flow'}
++          <span className="normal-case opacity-60"> (flow id, a UUID)</span>
++        </label>
++        <div className="flex gap-2">
++          <input
++            id={inputId}
++            type="text"
++            value={id}
++            list={isSource && options.length > 0 ? `${listId}-${which}` : undefined}
++            onChange={(e) => set({ [field]: e.target.value } as Partial<MxlFormValues>)}
++            placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
++            spellCheck={false}
++            autoComplete="off"
++            disabled={disabled}
++            className={`${inputCls} font-mono flex-1`}
++          />
++          {!isSource && (
++            <Button
++              type="button"
++              size="sm"
++              variant="ghost"
++              disabled={disabled}
++              onClick={() => set({ [field]: newFlowId() } as Partial<MxlFormValues>)}
++              title="Make a new flow id"
++            >
++              New id
++            </Button>
++          )}
++        </div>
++        {isSource && options.length > 0 && (
++          <datalist id={`${listId}-${which}`}>
++            {options.map((f) => (
++              <option key={f.id} value={f.id}>{flowLabel(f)}</option>
++            ))}
++          </datalist>
++        )}
++        {hint && <p className="text-xs text-yellow-400 mt-1">{hint}</p>}
++      </div>
++    )
++  }
++
++  return (
++    <div className="flex flex-col gap-3">
++      {flowField('video')}
++      {flowField('audio')}
++      <div>
++        <label className={labelCls} htmlFor={`mxl-${kind}-domain`}>
++          Domain <span className="normal-case opacity-60">(optional; the default domain when empty)</span>
++        </label>
++        <input
++          id={`mxl-${kind}-domain`}
++          type="text"
++          value={value.domain}
++          onChange={(e) => set({ domain: e.target.value })}
++          placeholder={loaded?.domain ?? '/run/mxl'}
++          spellCheck={false}
++          autoComplete="off"
++          disabled={disabled}
++          className={`${inputCls} font-mono`}
++        />
++      </div>
++      {isSource && (
++        <div>
++          <label className={labelCls} htmlFor="mxl-source-delay">
++            Delay <span className="normal-case opacity-60">(ms, 0-{MXL_DELAY_MAX_MS}; Strom&apos;s default when empty)</span>
++          </label>
++          <input
++            id="mxl-source-delay"
++            type="number"
++            min={0}
++            max={MXL_DELAY_MAX_MS}
++            step={1}
++            value={value.delayMs}
++            onChange={(e) => set({ delayMs: e.target.value })}
++            disabled={disabled}
++            className={inputCls}
++          />
++          <p className="mt-1 text-xs text-[--color-text-muted] opacity-70">
++            Added to the flows&apos; timestamps so grains that arrive late still play. A larger delay is safer and adds that much to the picture and sound.
++          </p>
++        </div>
++      )}
++      {note && <p className="text-xs text-[--color-text-muted]">{note}</p>}
++      {!isSource && (
++        <p className="text-xs text-[--color-text-muted] opacity-70">
++          The programme picture is written to the video flow and the main mix to the audio flow, both raw. Only one output may write a flow, and a flow
++          another writer already holds is refused when the production is activated. Changing the flows needs the production to be off air.
++        </p>
++      )}
++      {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
++    </div>
++  )
++}
+diff --git a/src/components/ui/MxlHealth.tsx b/src/components/ui/MxlHealth.tsx
+new file mode 100644
+index 0000000..7c9c722
+--- /dev/null
++++ b/src/components/ui/MxlHealth.tsx
+@@ -0,0 +1,14 @@
++import type { OutputStatus } from '@/lib/api'
++import { mxlHealthBadge } from '@/lib/mxl'
++import { Badge } from '@/components/ui/Badge'
++
++/** Whether a process is writing the flows of an `mxl` source or output. Read on request, so as old as the last refresh. */
++export function MxlHealth({ status, kind }: { status: OutputStatus | undefined; kind: 'source' | 'output' }) {
++  const badge = mxlHealthBadge(status, kind)
++  if (!badge) return null
++  return (
++    <span title={badge.title}>
++      <Badge variant={badge.variant} label={badge.label} />
++    </span>
++  )
++}
+diff --git a/src/lib/api.ts b/src/lib/api.ts
+index fc97257..d0093ed 100644
+--- a/src/lib/api.ts
++++ b/src/lib/api.ts
+@@ -74,7 +74,48 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
+   return res.json() as Promise<T>
+ }
+ 
+-export type StreamType = 'srt' | 'efp' | 'whip' | 'test1' | 'test2' | 'html' | 'clip'
++export type StreamType = 'srt' | 'efp' | 'whip' | 'test1' | 'test2' | 'html' | 'clip' | 'mxl'
++
++/**
++ * The MXL flows an `mxl` source reads or an `mxl` output writes (open-live
++ * `docs/specs/mxl.md`). MXL shares raw video and sound between processes on one
++ * host through a *domain*; flows are named by UUID. At least one flow id is set.
++ */
++export interface MxlFlows {
++  videoFlowId?: string
++  audioFlowId?: string
++  /** Domain directory on the Strom host; absent means Strom's default. */
++  domain?: string
++}
++
++/** `mxl` on a source: the flows, and how late their grains may arrive. */
++export interface MxlSourceSettings extends MxlFlows {
++  /** Milliseconds added to the flows' timestamps; absent means Strom's default. */
++  delayMs?: number
++}
++
++/** One flow in `GET /api/v1/mxl/flows`. Only `id` is certain; the rest depends on the registry. */
++export interface MxlFlowInfo {
++  id: string
++  format?: string
++  width?: number
++  height?: number
++  rate?: string
++  /** Audio flows: samples per second and channel count. */
++  sampleRate?: string
++  channels?: number
++  label?: string
++  /** `null` when the registry cannot tell whether a process is writing the flow. */
++  writerActive?: boolean | null
++}
++
++/** Response of `GET /api/v1/mxl/flows`. `configured: false` means the backend has no registry: ids are typed in. */
++export interface MxlFlowListing {
++  configured: boolean
++  available: boolean
++  domain?: string
++  flows: MxlFlowInfo[]
++}
+ 
+ /**
+  * Authenticated-HTML-source material, mirroring the accepted spec
+@@ -139,6 +180,14 @@ export interface ApiSource {
+    * never present here — the API masks it to `header.valueSet`.
+    */
+   auth?: HtmlSourceAuth
++  /** `mxl` sources only: the flows read. */
++  mxl?: MxlSourceSettings
++  /**
++   * `mxl` sources only, read-only: whether a process is writing the flows
++   * (`healthy`), none is (`down`), or that cannot be told (`unknown`, also
++   * when the backend has no flow registry).
++   */
++  health?: OutputStatus
+ }
+ 
+ export interface ProductionSourceAssignment {
+@@ -202,7 +251,7 @@ export interface ProductionGraphicAssignment {
+  * active (open-live #41, #534). Its storage target is `connectionId` (absent or
+  * `"default"` = the instance's env storage).
+  */
+-export type OutputType = 'mpegtssrt' | 'efpsrt' | 'whep' | 'rtmp' | 'recording'
++export type OutputType = 'mpegtssrt' | 'efpsrt' | 'whep' | 'rtmp' | 'recording' | 'mxl'
+ 
+ /**
+  * RTMP multi-destination platform presets (open-live epic #319, spec
+@@ -330,6 +379,8 @@ export interface ApiOutput {
+    * `"default"` means the instance default storage.
+    */
+   connectionId?: string
++  /** `mxl` outputs only: the flows the programme is written to. */
++  mxl?: MxlFlows
+   createdAt: string
+   updatedAt: string
+ }
+@@ -898,6 +949,8 @@ export interface OutputCreateInput {
+   url?: string
+   rtmp?: RtmpDestinationInput
+   connectionId?: string
++  /** `mxl` outputs only; the flow ids are chosen by the operator. */
++  mxl?: MxlFlows
+ }
+ 
+ /** `PATCH /api/v1/outputs/:id` body. `connectionId` re-points a `recording` output. */
+@@ -906,6 +959,14 @@ export interface OutputPatchInput {
+   url?: string
+   rtmp?: RtmpDestinationInput
+   connectionId?: string
++  /** `mxl` outputs only; refused (409) while the output is on air. */
++  mxl?: MxlFlows
++}
++
++/** Discovery of the MXL flows on the Strom host, for choosing the flows of an `mxl` source. */
++export const mxlApi = {
++  flows: () =>
++    request<MxlFlowListing>('/api/v1/mxl/flows', { quiet: true }),
+ }
+ 
+ export const outputsApi = {
+diff --git a/src/lib/mxl.test.ts b/src/lib/mxl.test.ts
+new file mode 100644
+index 0000000..a397870
+--- /dev/null
++++ b/src/lib/mxl.test.ts
+@@ -0,0 +1,149 @@
++import { describe, expect, it } from 'vitest'
++import type { MxlFlowListing } from '@/lib/api'
++import {
++  emptyMxlForm,
++  flowHint,
++  flowLabel,
++  flowsOfKind,
++  isFlowId,
++  mxlFormFrom,
++  mxlHealthBadge,
++  mxlSummary,
++  mxlTitle,
++  newFlowId,
++  parseOutputFlows,
++  parseSourceFlows,
++} from './mxl'
++
++const V = '1a2b3c4d-0000-4000-8000-000000000001'
++const A = '5e6f7a8b-0000-4000-8000-000000000002'
++
++const LISTING: MxlFlowListing = {
++  configured: true,
++  available: true,
++  domain: '/run/mxl',
++  flows: [
++    { id: V, format: 'video', width: 1280, height: 720, rate: '25', label: 'Camera A', writerActive: true },
++    { id: A, format: 'audio', sampleRate: '48000', channels: 2, label: 'Camera A sound', writerActive: false },
++  ],
++}
++
++describe('flow ids', () => {
++  it('accepts a UUID in either case, with spaces around it', () => {
++    expect(isFlowId(V)).toBe(true)
++    expect(isFlowId(`  ${V.toUpperCase()} `)).toBe(true)
++  })
++  it.each(['', 'camera', '1a2b3c4d', `${V}x`])('refuses %j', (id) => {
++    expect(isFlowId(id)).toBe(false)
++  })
++  it('makes a new id the backend accepts', () => {
++    expect(isFlowId(newFlowId())).toBe(true)
++  })
++})
++
++describe('parseSourceFlows', () => {
++  it('needs at least one flow', () => {
++    expect(parseSourceFlows(emptyMxlForm)).toMatchObject({ ok: false })
++  })
++  it('stores ids in lower case and leaves out what is empty', () => {
++    const r = parseSourceFlows({ ...emptyMxlForm, videoFlowId: ` ${V.toUpperCase()} ` })
++    expect(r).toEqual({ ok: true, value: { videoFlowId: V } })
++  })
++  it('keeps the domain and the delay when given, and a delay of 0', () => {
++    const r = parseSourceFlows({ videoFlowId: V, audioFlowId: A, domain: ' /run/mxl ', delayMs: '0' })
++    expect(r).toEqual({ ok: true, value: { videoFlowId: V, audioFlowId: A, domain: '/run/mxl', delayMs: 0 } })
++  })
++  it('refuses an id that is not a UUID, naming the flow', () => {
++    expect(parseSourceFlows({ ...emptyMxlForm, videoFlowId: 'nope' })).toEqual({ ok: false, error: 'The video flow id must be a UUID.' })
++    expect(parseSourceFlows({ ...emptyMxlForm, audioFlowId: 'nope' })).toEqual({ ok: false, error: 'The audio flow id must be a UUID.' })
++  })
++  it('refuses one id used for both flows', () => {
++    expect(parseSourceFlows({ ...emptyMxlForm, videoFlowId: V, audioFlowId: V.toUpperCase() })).toMatchObject({ ok: false })
++  })
++  it('refuses a domain that is not an absolute path', () => {
++    expect(parseSourceFlows({ ...emptyMxlForm, videoFlowId: V, domain: 'run/mxl' })).toMatchObject({ ok: false })
++  })
++  it.each(['-1', '10001', '2.5', 'abc'])('refuses a delay of %j', (delayMs) => {
++    expect(parseSourceFlows({ ...emptyMxlForm, videoFlowId: V, delayMs })).toMatchObject({ ok: false })
++  })
++  it('accepts the largest delay', () => {
++    expect(parseSourceFlows({ ...emptyMxlForm, videoFlowId: V, delayMs: '10000' })).toMatchObject({ ok: true })
++  })
++})
++
++describe('parseOutputFlows', () => {
++  it('ignores the delay field, which outputs do not have', () => {
++    expect(parseOutputFlows({ ...emptyMxlForm, videoFlowId: V, delayMs: 'junk' })).toEqual({ ok: true, value: { videoFlowId: V } })
++  })
++  it('needs at least one flow', () => {
++    expect(parseOutputFlows(emptyMxlForm)).toMatchObject({ ok: false })
++  })
++})
++
++describe('mxlFormFrom', () => {
++  it('fills the form from the stored flows and back again', () => {
++    const form = mxlFormFrom({ videoFlowId: V, audioFlowId: A, domain: '/run/mxl', delayMs: 200 })
++    expect(form).toEqual({ videoFlowId: V, audioFlowId: A, domain: '/run/mxl', delayMs: '200' })
++    expect(parseSourceFlows(form)).toEqual({ ok: true, value: { videoFlowId: V, audioFlowId: A, domain: '/run/mxl', delayMs: 200 } })
++  })
++  it('is empty for no flows', () => {
++    expect(mxlFormFrom(undefined)).toEqual(emptyMxlForm)
++  })
++})
++
++describe('what a row says', () => {
++  it('names the flows by the start of their ids', () => {
++    expect(mxlSummary({ videoFlowId: V, audioFlowId: A })).toBe('video 1a2b3c4d · audio 5e6f7a8b')
++    expect(mxlSummary({ audioFlowId: A })).toBe('audio 5e6f7a8b')
++    expect(mxlSummary(undefined)).toBe('')
++  })
++  it('gives the full ids in the tooltip', () => {
++    expect(mxlTitle({ videoFlowId: V, audioFlowId: A })).toBe(`Video flow ${V}\nAudio flow ${A}`)
++    expect(mxlTitle(undefined)).toBe('')
++  })
++  it.each([
++    ['healthy', 'HEALTHY', 'connected'],
++    ['down', 'DOWN', 'error'],
++    ['unknown', 'UNKNOWN', 'idle'],
++    ['degraded', 'DEGRADED', 'connecting'],
++  ] as const)('shows %s as %s', (status, label, variant) => {
++    expect(mxlHealthBadge(status)).toMatchObject({ label, variant })
++  })
++  it('says that an output with no writer is normal while its production is off air', () => {
++    expect(mxlHealthBadge('down', 'output')?.title).toMatch(/off air/)
++    expect(mxlHealthBadge('down', 'source')?.title).not.toMatch(/off air/)
++  })
++  it('shows nothing when the backend sent no health', () => {
++    expect(mxlHealthBadge(undefined)).toBeNull()
++  })
++})
++
++describe('the flow list', () => {
++  it('offers only flows of the kind asked for', () => {
++    expect(flowsOfKind(LISTING, 'video').map((f) => f.id)).toEqual([V])
++    expect(flowsOfKind(LISTING, 'audio').map((f) => f.id)).toEqual([A])
++  })
++  it('offers nothing without a registry or when it is not available', () => {
++    expect(flowsOfKind(null, 'video')).toEqual([])
++    expect(flowsOfKind({ configured: false, available: false, flows: [] }, 'video')).toEqual([])
++    expect(flowsOfKind({ ...LISTING, available: false }, 'video')).toEqual([])
++  })
++  it('describes a video flow and an audio flow', () => {
++    expect(flowLabel(LISTING.flows[0]!)).toBe('Camera A · 1280x720 25 fps')
++    expect(flowLabel(LISTING.flows[1]!)).toBe('Camera A sound · 48000 Hz 2 ch no writer')
++  })
++  it('falls back to the short id when a flow has no label', () => {
++    expect(flowLabel({ id: V })).toBe('1a2b3c4d')
++  })
++  it('warns about an unknown flow, a flow of the wrong kind and a flow nobody writes', () => {
++    expect(flowHint(LISTING, '99999999-0000-4000-8000-000000000009', 'video')).toMatch(/no flow with this id/)
++    expect(flowHint(LISTING, A, 'video')).toBe('This is a audio flow, not video.')
++    expect(flowHint(LISTING, A, 'audio')).toBe('This flow exists, but nothing is writing it.')
++    expect(flowHint(LISTING, V, 'video')).toBeNull()
++  })
++  it('says nothing for a half-typed id or without a registry', () => {
++    expect(flowHint(LISTING, '1a2b', 'video')).toBeNull()
++    expect(flowHint(null, V, 'video')).toBeNull()
++    expect(flowHint({ configured: false, available: false, flows: [] }, V, 'video')).toBeNull()
++  })
++})
+diff --git a/src/lib/mxl.ts b/src/lib/mxl.ts
+new file mode 100644
+index 0000000..d7ef6d5
+--- /dev/null
++++ b/src/lib/mxl.ts
+@@ -0,0 +1,171 @@
++import type { MxlFlowInfo, MxlFlowListing, MxlFlows, MxlSourceSettings, OutputStatus } from '@/lib/api'
++
++/**
++ * MXL sources and outputs (open-live `docs/specs/mxl.md`): the form values, the
++ * checks the backend repeats, and how a flow and its health are shown.
++ */
++
++const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
++
++/** Longest delay the backend accepts, in milliseconds. */
++export const MXL_DELAY_MAX_MS = 10_000
++
++export function isFlowId(value: string): boolean {
++  return UUID_RE.test(value.trim())
++}
++
++/** A new flow id, for an output: the operator chooses the id of a flow it writes. */
++export function newFlowId(): string {
++  return crypto.randomUUID()
++}
++
++/** What the operator typed, as strings. */
++export interface MxlFormValues {
++  videoFlowId: string
++  audioFlowId: string
++  domain: string
++  /** Sources only; ignored for outputs. */
++  delayMs: string
++}
++
++export const emptyMxlForm: MxlFormValues = { videoFlowId: '', audioFlowId: '', domain: '', delayMs: '' }
++
++export function mxlFormFrom(mxl: MxlSourceSettings | undefined): MxlFormValues {
++  return {
++    videoFlowId: mxl?.videoFlowId ?? '',
++    audioFlowId: mxl?.audioFlowId ?? '',
++    domain: mxl?.domain ?? '',
++    delayMs: mxl?.delayMs !== undefined ? String(mxl.delayMs) : '',
++  }
++}
++
++export type MxlParse<T> = { ok: true; value: T } | { ok: false; error: string }
++
++function flowsFrom(form: MxlFormValues): MxlParse<MxlFlows> {
++  const video = form.videoFlowId.trim()
++  const audio = form.audioFlowId.trim()
++  const domain = form.domain.trim()
++  if (!video && !audio) return { ok: false, error: 'Enter a video flow id, an audio flow id, or both.' }
++  if (video && !isFlowId(video)) return { ok: false, error: 'The video flow id must be a UUID.' }
++  if (audio && !isFlowId(audio)) return { ok: false, error: 'The audio flow id must be a UUID.' }
++  if (video && audio && video.toLowerCase() === audio.toLowerCase()) {
++    return { ok: false, error: 'The video and audio flows must be different.' }
++  }
++  if (domain && !domain.startsWith('/')) return { ok: false, error: 'The domain must be an absolute path, such as /run/mxl.' }
++  return {
++    ok: true,
++    value: {
++      ...(video ? { videoFlowId: video.toLowerCase() } : {}),
++      ...(audio ? { audioFlowId: audio.toLowerCase() } : {}),
++      ...(domain ? { domain } : {}),
++    },
++  }
++}
++
++/** The `mxl` body of an output. */
++export function parseOutputFlows(form: MxlFormValues): MxlParse<MxlFlows> {
++  return flowsFrom(form)
++}
++
++/** The `mxl` body of a source. An empty delay is left out, so Strom's default applies. */
++export function parseSourceFlows(form: MxlFormValues): MxlParse<MxlSourceSettings> {
++  const flows = flowsFrom(form)
++  if (!flows.ok) return flows
++  const raw = form.delayMs.trim()
++  if (!raw) return flows
++  const delay = Number(raw)
++  if (!Number.isInteger(delay) || delay < 0 || delay > MXL_DELAY_MAX_MS) {
++    return { ok: false, error: `The delay must be a whole number of milliseconds, 0 to ${MXL_DELAY_MAX_MS}.` }
++  }
++  return { ok: true, value: { ...flows.value, delayMs: delay } }
++}
++
++/** `1a2b3c4d`: enough to tell flows apart in a row. */
++export function shortFlowId(id: string): string {
++  return id.slice(0, 8)
++}
++
++/** One line for a source or output row: `video 1a2b3c4d · audio 5e6f7a8b`. */
++export function mxlSummary(mxl: MxlFlows | undefined): string {
++  if (!mxl) return ''
++  const parts: string[] = []
++  if (mxl.videoFlowId) parts.push(`video ${shortFlowId(mxl.videoFlowId)}`)
++  if (mxl.audioFlowId) parts.push(`audio ${shortFlowId(mxl.audioFlowId)}`)
++  return parts.join(' · ')
++}
++
++/** The full ids, for a tooltip on the one-line summary. */
++export function mxlTitle(mxl: MxlFlows | undefined): string {
++  if (!mxl) return ''
++  const lines: string[] = []
++  if (mxl.videoFlowId) lines.push(`Video flow ${mxl.videoFlowId}`)
++  if (mxl.audioFlowId) lines.push(`Audio flow ${mxl.audioFlowId}`)
++  return lines.join('\n')
++}
++
++/** The listed flows of one kind, for a picker. Flows whose format the registry did not say are kept. */
++export function flowsOfKind(listing: MxlFlowListing | null, kind: 'video' | 'audio'): MxlFlowInfo[] {
++  if (!listing || !listing.configured || !listing.available) return []
++  return listing.flows.filter((f) => !f.format || f.format === kind)
++}
++
++/** `Camera A · 1280x720 25 fps` or `Camera A · 48000 Hz, 2 ch`; the short id stands in for a missing label. */
++export function flowLabel(flow: MxlFlowInfo): string {
++  const name = flow.label?.trim() || shortFlowId(flow.id)
++  const detail: string[] = []
++  if (flow.format === 'audio') {
++    if (flow.sampleRate) detail.push(`${flow.sampleRate} Hz`)
++    if (flow.channels) detail.push(`${flow.channels} ch`)
++  } else {
++    if (flow.width && flow.height) detail.push(`${flow.width}x${flow.height}`)
++    if (flow.rate) detail.push(`${flow.rate} fps`)
++  }
++  if (flow.writerActive === false) detail.push('no writer')
++  return detail.length > 0 ? `${name} · ${detail.join(' ')}` : name
++}
++
++/** The listed flow with this id, ignoring case. */
++export function findFlow(listing: MxlFlowListing | null, id: string): MxlFlowInfo | undefined {
++  const wanted = id.trim().toLowerCase()
++  if (!wanted || !listing) return undefined
++  return listing.flows.find((f) => f.id.toLowerCase() === wanted)
++}
++
++/**
++ * What a flow id says about the flow, shown under the field. `null` when
++ * nothing useful can be said (no id yet, or no registry to ask).
++ */
++export function flowHint(listing: MxlFlowListing | null, id: string, kind: 'video' | 'audio'): string | null {
++  const value = id.trim()
++  if (!value || !listing || !listing.configured || !listing.available) return null
++  if (!isFlowId(value)) return null
++  const flow = findFlow(listing, value)
++  if (!flow) return 'Not in the flow list: no flow with this id exists on the host yet.'
++  if (flow.format && flow.format !== kind) return `This is a ${flow.format} flow, not ${kind}.`
++  if (flow.writerActive === false) return 'This flow exists, but nothing is writing it.'
++  return null
++}
++
++/**
++ * Badge for the health of an `mxl` source or output. For an output, `down`
++ * is normal while its production is off air: nothing writes the flows then.
++ */
++export function mxlHealthBadge(
++  status: OutputStatus | undefined,
++  kind: 'source' | 'output' = 'source',
++): { variant: 'connected' | 'connecting' | 'error' | 'idle'; label: string; title: string } | null {
++  switch (status) {
++    case 'healthy': return { variant: 'connected', label: 'HEALTHY', title: 'A process is writing these flows' }
++    case 'degraded': return { variant: 'connecting', label: 'DEGRADED', title: 'Only some of the flows have a writer' }
++    case 'down':
++      return {
++        variant: 'error',
++        label: 'DOWN',
++        title: kind === 'output'
++          ? 'Nothing is writing these flows. This is normal while the production is off air.'
++          : 'Nothing is writing these flows',
++      }
++    case 'unknown': return { variant: 'idle', label: 'UNKNOWN', title: 'The flow list is not available, so the writer cannot be checked' }
++    default: return null
++  }
++}
+diff --git a/src/pages/SetupPage/OutputsPanel.mxl.test.tsx b/src/pages/SetupPage/OutputsPanel.mxl.test.tsx
+new file mode 100644
+index 0000000..7aa34ed
+--- /dev/null
++++ b/src/pages/SetupPage/OutputsPanel.mxl.test.tsx
+@@ -0,0 +1,146 @@
++// @vitest-environment jsdom
++/**
++ * MXL outputs (open-live `docs/specs/mxl.md`): the programme is written to
++ * flows whose ids the operator chooses. The row shows them with their health,
++ * New Output can make the ids, and a refusal (a flow another output or a source
++ * holds, or a writer already on it) stays in the dialog.
++ */
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
++import { ApiError, mxlApi, outputsApi, serverInfoApi, storageConnectionsApi, type ApiOutput } from '@/lib/api'
++import { isFlowId } from '@/lib/mxl'
++import { useOutputsStore } from '@/store/outputs.store'
++import { useProductionsStore } from '@/store/productions.store'
++import { OutputsPanel } from './OutputsPanel'
++
++const V = '1a2b3c4d-0000-4000-8000-000000000001'
++const A = '5e6f7a8b-0000-4000-8000-000000000002'
++
++const PGM: ApiOutput = {
++  id: 'out-mxl',
++  name: 'Programme MXL',
++  outputType: 'mxl',
++  mxl: { videoFlowId: V, audioFlowId: A, domain: '/run/mxl' },
++  status: 'healthy',
++  createdAt: '2026-01-01T00:00:00Z',
++  updatedAt: '2026-01-01T00:00:00Z',
++}
++
++function setup(outputs: ApiOutput[] = [PGM]) {
++  vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addEventListener: () => {}, removeEventListener: () => {} }))
++  vi.spyOn(outputsApi, 'list').mockResolvedValue(outputs)
++  vi.spyOn(storageConnectionsApi, 'list').mockResolvedValue([])
++  vi.spyOn(serverInfoApi, 'get').mockResolvedValue(null as never)
++  vi.spyOn(mxlApi, 'flows').mockResolvedValue({ configured: true, available: true, domain: '/run/mxl', flows: [] })
++  useOutputsStore.setState({ outputs: [], isLoading: false, lastFetchedAt: Date.now() })
++  useProductionsStore.setState({ productions: [] })
++}
++
++beforeEach(() => setup())
++
++afterEach(() => {
++  cleanup()
++  vi.restoreAllMocks()
++  vi.unstubAllGlobals()
++})
++
++async function openNewMxlDialog() {
++  render(<OutputsPanel />)
++  await screen.findByText('Programme MXL')
++  fireEvent.click(screen.getByRole('button', { name: '+ New Output' }))
++  fireEvent.click(await screen.findByRole('button', { name: 'MXL' }))
++  fireEvent.change(screen.getAllByRole('textbox')[0]!, { target: { value: 'Second programme' } })
++}
++
++describe('MXL output row', () => {
++  it('shows the flows, the domain and the health', async () => {
++    render(<OutputsPanel />)
++    expect(await screen.findByText(/video 1a2b3c4d/)).toBeTruthy()
++    expect(screen.getByText(/audio 5e6f7a8b/)).toBeTruthy()
++    expect(screen.getByText('/run/mxl')).toBeTruthy()
++    expect(screen.getByText('HEALTHY')).toBeTruthy()
++  })
++
++  it('shows an output nobody is writing as down', async () => {
++    cleanup()
++    vi.restoreAllMocks()
++    setup([{ ...PGM, status: 'down' }])
++    render(<OutputsPanel />)
++    expect(await screen.findByText('DOWN')).toBeTruthy()
++  })
++})
++
++describe('New MXL output', () => {
++  it('makes new ids on request and creates the output with them', async () => {
++    const create = vi.spyOn(outputsApi, 'create').mockResolvedValue({ ...PGM, id: 'out-2', name: 'Second programme' })
++    await openNewMxlDialog()
++    const buttons = screen.getAllByRole('button', { name: 'New id' })
++    expect(buttons).toHaveLength(2)
++    buttons.forEach((b) => fireEvent.click(b))
++    const video = (screen.getByLabelText(/Video flow/) as HTMLInputElement).value
++    const audio = (screen.getByLabelText(/Audio flow/) as HTMLInputElement).value
++    expect(isFlowId(video)).toBe(true)
++    expect(isFlowId(audio)).toBe(true)
++    expect(video).not.toBe(audio)
++    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
++    await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
++    expect(create.mock.calls[0]![0]).toEqual({ name: 'Second programme', outputType: 'mxl', mxl: { videoFlowId: video, audioFlowId: audio } })
++    await waitFor(() => expect(screen.queryByText('New Output')).toBeNull())
++  })
++
++  it('does not offer a delay, which only sources have', async () => {
++    await openNewMxlDialog()
++    expect(screen.queryByLabelText(/Delay/)).toBeNull()
++  })
++
++  it('refuses an output with no flow, inline, without calling the backend', async () => {
++    const create = vi.spyOn(outputsApi, 'create')
++    await openNewMxlDialog()
++    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
++    expect(await screen.findByText('Enter a video flow id, an audio flow id, or both.')).toBeTruthy()
++    expect(create).not.toHaveBeenCalled()
++  })
++
++  it('keeps the dialog open with the reason when another output writes the flow', async () => {
++    vi.spyOn(outputsApi, 'create').mockRejectedValue(new ApiError('MXL flow is already written by output "Programme MXL"', 409))
++    await openNewMxlDialog()
++    fireEvent.change(screen.getByLabelText(/Video flow/), { target: { value: V } })
++    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
++    expect(await screen.findByText('MXL flow is already written by output "Programme MXL"')).toBeTruthy()
++    expect(screen.getByText('New Output')).toBeTruthy()
++  })
++})
++
++describe('Edit MXL output', () => {
++  async function openEdit() {
++    render(<OutputsPanel />)
++    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
++    await screen.findByText('Edit Output')
++  }
++
++  it('starts from the stored flows', async () => {
++    await openEdit()
++    expect((screen.getByLabelText(/Video flow/) as HTMLInputElement).value).toBe(V)
++    expect((screen.getByLabelText(/Audio flow/) as HTMLInputElement).value).toBe(A)
++    expect((screen.getByLabelText(/Domain/) as HTMLInputElement).value).toBe('/run/mxl')
++  })
++
++  it('PATCHes the flows with the name, and closes', async () => {
++    const update = vi.spyOn(outputsApi, 'update').mockResolvedValue({ ...PGM, name: 'Renamed' })
++    await openEdit()
++    fireEvent.change(screen.getAllByRole('textbox')[0]!, { target: { value: 'Renamed' } })
++    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
++    await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
++    expect(update.mock.calls[0]![0]).toBe('out-mxl')
++    expect(update.mock.calls[0]![1]).toEqual({ name: 'Renamed', mxl: { videoFlowId: V, audioFlowId: A, domain: '/run/mxl' } })
++    await waitFor(() => expect(screen.queryByText('Edit Output')).toBeNull())
++  })
++
++  it('shows the reason inline when the flows cannot be changed', async () => {
++    vi.spyOn(outputsApi, 'update').mockRejectedValue(new ApiError('An output on air cannot change its flows', 409))
++    await openEdit()
++    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
++    expect(await screen.findByText('An output on air cannot change its flows')).toBeTruthy()
++    expect(screen.getByText('Edit Output')).toBeTruthy()
++  })
++})
+diff --git a/src/pages/SetupPage/OutputsPanel.tsx b/src/pages/SetupPage/OutputsPanel.tsx
+index 5df3f56..90acd49 100644
+--- a/src/pages/SetupPage/OutputsPanel.tsx
++++ b/src/pages/SetupPage/OutputsPanel.tsx
+@@ -7,6 +7,9 @@ import { DEFAULT_RELAY, bareQueryKeyError, buildListenerAddress, buildRelayAddre
+ import { Button } from '@/components/ui/Button'
+ import { Modal } from '@/components/ui/Modal'
+ import { Badge } from '@/components/ui/Badge'
++import { MxlFlowFields } from '@/components/ui/MxlFlowFields'
++import { MxlHealth } from '@/components/ui/MxlHealth'
++import { emptyMxlForm, mxlFormFrom, mxlSummary, mxlTitle, parseOutputFlows, type MxlFormValues } from '@/lib/mxl'
+ import { StatusDot } from '@/components/ui/StatusDot'
+ import { InlineCopyButton } from '@/components/ui/InlineCopyButton'
+ import { DirectionToggle, ListenerFields, RELAY_LABEL, RelayFields, RemovePassphraseButton, SrtWarning, inputCls, labelCls, listenerPortFor, listenerReady, useListenerPortMode, useSrtOffer } from '@/components/ui/SrtDirectionFields'
+@@ -22,7 +25,7 @@ import {
+   storageSelection,
+ } from '@/lib/recordingOutput'
+ 
+-const CREATABLE_OUTPUT_TYPES: OutputType[] = ['mpegtssrt', 'efpsrt', 'rtmp', 'recording']
++const CREATABLE_OUTPUT_TYPES: OutputType[] = ['mpegtssrt', 'efpsrt', 'rtmp', 'recording', 'mxl']
+ 
+ const OUTPUT_TYPE_LABELS: Record<OutputType, string> = {
+   mpegtssrt: 'MPEG-TS/SRT',
+@@ -30,6 +33,7 @@ const OUTPUT_TYPE_LABELS: Record<OutputType, string> = {
+   whep: 'WHEP',
+   rtmp: 'RTMP',
+   recording: 'Recording',
++  mxl: 'MXL',
+ }
+ 
+ const LISTENER_LABEL = 'Listener'
+@@ -90,6 +94,8 @@ interface EditState {
+   connectionId?: string
+   /** Storage selector value: '' = default, else a stored connection id. */
+   storage: string
++  // MXL-only fields (present when outputType === 'mxl').
++  mxl: MxlFormValues
+ }
+ 
+ interface RecordingStorageFieldProps {
+@@ -233,6 +239,8 @@ export function OutputsPanel({ onOpenStorage }: OutputsPanelProps = {}) {
+   const [newCustomUrl, setNewCustomUrl] = useState('')
+   const [newStreamKey, setNewStreamKey] = useState('')
+   const [newStorage, setNewStorage] = useState('')
++  const [newMxl, setNewMxl] = useState<MxlFormValues>({ ...emptyMxlForm })
++  const [newMxlError, setNewMxlError] = useState<string | null>(null)
+ 
+   function resetAdd() {
+     setNewName('')
+@@ -246,6 +254,8 @@ export function OutputsPanel({ onOpenStorage }: OutputsPanelProps = {}) {
+     setNewCustomUrl('')
+     setNewStreamKey('')
+     setNewStorage('')
++    setNewMxl({ ...emptyMxlForm })
++    setNewMxlError(null)
+     setAddUrlError(null)
+     setAddError(null)
+   }
+@@ -263,7 +273,9 @@ export function OutputsPanel({ onOpenStorage }: OutputsPanelProps = {}) {
+     ? newStorage
+     : (addStorageOptions.find((o) => !o.disabled)?.value ?? newStorage)
+   const addReady = !!newName.trim() && !saving && (
+-    newType === 'rtmp'
++    newType === 'mxl'
++      ? true
++      : newType === 'rtmp'
+       ? rtmpAddReady
+       : newType === 'recording'
+         ? recordingStorageReady(storageConnections, storageLoaded, newStorageValue)
+@@ -293,6 +305,12 @@ export function OutputsPanel({ onOpenStorage }: OutputsPanelProps = {}) {
+       await submitAdd(recordingCreateInput(newName, newStorageValue))
+       return
+     }
++    if (newType === 'mxl') {
++      const flows = parseOutputFlows(newMxl)
++      if (!flows.ok) { setNewMxlError(flows.error); return }
++      await submitAdd({ name: newName.trim(), outputType: 'mxl', mxl: flows.value })
++      return
++    }
+     if (newType === 'rtmp') {
+       const rtmp: RtmpDestinationInput = {
+         platform: newPlatform,
+@@ -351,6 +369,7 @@ export function OutputsPanel({ onOpenStorage }: OutputsPanelProps = {}) {
+       clearKey: false,
+       connectionId: o.connectionId,
+       storage: storageSelection(o.connectionId),
++      mxl: mxlFormFrom(o.mxl),
+     })
+     setEditUrlError(null)
+     setEditError(null)
+@@ -363,7 +382,9 @@ export function OutputsPanel({ onOpenStorage }: OutputsPanelProps = {}) {
+   }
+ 
+   const editReady = !!editTarget && !!editTarget.name.trim() && !saving && (
+-    editTarget.outputType === 'recording'
++    editTarget.outputType === 'mxl'
++      ? true
++      : editTarget.outputType === 'recording'
+       ? recordingStorageReady(storageConnections, storageLoaded, editTarget.storage, storageSelection(editTarget.connectionId)) ||
+         // Unchanged storage (even one no longer offered) can be kept on a rename.
+         editTarget.storage === storageSelection(editTarget.connectionId)
+@@ -400,6 +421,12 @@ export function OutputsPanel({ onOpenStorage }: OutputsPanelProps = {}) {
+       )
+       return
+     }
++    if (editTarget.outputType === 'mxl') {
++      const flows = parseOutputFlows(editTarget.mxl)
++      if (!flows.ok) { setEditUrlError(flows.error); return }
++      await submitEdit(editTarget.id, { name: editTarget.name.trim(), mxl: flows.value })
++      return
++    }
+     if (editTarget.outputType === 'rtmp') {
+       // Build the write-only rtmp patch. streamKey: cleared → '', a new key →
+       // send it, otherwise omitted so the stored ciphertext is kept untouched.
+@@ -483,6 +510,7 @@ export function OutputsPanel({ onOpenStorage }: OutputsPanelProps = {}) {
+                     {OUTPUT_TYPE_LABELS[o.outputType]}
+                   </span>
+                   {o.outputType === 'rtmp' && o.status && <StatusBadge status={o.status} />}
++                  {o.outputType === 'mxl' && <MxlHealth status={o.status} kind="output" />}
+                   {viewer && <InlineCopyButton label="Viewer address" value={viewer} />}
+                 </div>
+                 {o.outputType === 'recording' && (
+@@ -490,6 +518,12 @@ export function OutputsPanel({ onOpenStorage }: OutputsPanelProps = {}) {
+                     Storage: {storageLoaded ? recordingStorageLabel(o.connectionId, storageConnections) : (storageSelection(o.connectionId) || 'Default')}
+                   </span>
+                 )}
++                {o.outputType === 'mxl' && (
++                  <span className="text-xs text-[--color-text-muted] font-mono truncate block" title={mxlTitle(o.mxl)}>
++                    {mxlSummary(o.mxl)}
++                    {o.mxl?.domain && <span className="ml-2 opacity-60">{o.mxl.domain}</span>}
++                  </span>
++                )}
+                 {o.rtmp && (
+                   <span className="text-xs text-[--color-text-muted] font-mono truncate block">
+                     {RTMP_PLATFORM_LABELS[o.rtmp.platform]} · {o.rtmp.ingestUrl} · {o.rtmp.streamKeySet ? 'key set' : 'no key'}
+@@ -592,7 +626,14 @@ export function OutputsPanel({ onOpenStorage }: OutputsPanelProps = {}) {
+               ))}
+             </div>
+           </div>
+-          {newType === 'recording' ? (
++          {newType === 'mxl' ? (
++            <MxlFlowFields
++              kind="output"
++              value={newMxl}
++              onChange={(mxl) => { setNewMxl(mxl); setNewMxlError(null); setAddError(null) }}
++              error={newMxlError}
++            />
++          ) : newType === 'recording' ? (
+             <RecordingStorageField
+               value={newStorageValue}
+               onChange={(v) => { setNewStorage(v); setAddError(null) }}
+@@ -670,7 +711,14 @@ export function OutputsPanel({ onOpenStorage }: OutputsPanelProps = {}) {
+                 className={inputCls}
+               />
+             </div>
+-            {editTarget.outputType === 'recording' ? (
++            {editTarget.outputType === 'mxl' ? (
++              <MxlFlowFields
++                kind="output"
++                value={editTarget.mxl}
++                onChange={(mxl) => { setEditTarget({ ...editTarget, mxl }); setEditUrlError(null); setEditError(null) }}
++                error={editUrlError}
++              />
++            ) : editTarget.outputType === 'recording' ? (
+               <RecordingStorageField
+                 value={editTarget.storage}
+                 current={storageSelection(editTarget.connectionId)}
+diff --git a/src/pages/SetupPage/ProductionsPanel.tsx b/src/pages/SetupPage/ProductionsPanel.tsx
+index 6c3f0d4..6047ee8 100644
+--- a/src/pages/SetupPage/ProductionsPanel.tsx
++++ b/src/pages/SetupPage/ProductionsPanel.tsx
+@@ -34,6 +34,7 @@ const STREAM_TYPE_LABELS = {
+   html: 'HTML',
+   test1: 'Pinwheel',
+   test2: 'Colors',
++  mxl: 'MXL',
+ } as const
+ 
+ // ---------------------------------------------------------------------------
+@@ -277,9 +278,10 @@ const OUTPUT_TYPE_LABELS: Record<string, string> = {
+   efpsrt: 'EFP/SRT',
+   rtmp: 'RTMP',
+   recording: 'Recording',
++  mxl: 'MXL',
+ }
+ 
+-const OUTPUTS_INFO = 'Output destinations for the programme signal: SRT transmitters, EFP encoders, RTMP platforms, and a Recording to object storage.'
++const OUTPUTS_INFO = 'Output destinations for the programme signal: SRT transmitters, EFP encoders, RTMP platforms, MXL flows on the host, and a Recording to object storage.'
+ 
+ /** "Recording" tag on a production output slot (studio#219). */
+ function RecordingTag() {
+diff --git a/src/pages/SetupPage/SourcesPanel.mxl.test.tsx b/src/pages/SetupPage/SourcesPanel.mxl.test.tsx
+new file mode 100644
+index 0000000..c3b8a2a
+--- /dev/null
++++ b/src/pages/SetupPage/SourcesPanel.mxl.test.tsx
+@@ -0,0 +1,243 @@
++// @vitest-environment jsdom
++/**
++ * MXL sources (open-live `docs/specs/mxl.md`): the row shows the flows and
++ * whether a writer holds them, New Source and Edit Source take the flow ids,
++ * the delay and the domain, and a refused save keeps the dialog open.
++ */
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
++import { ApiError, gatewaysApi, mxlApi, serverInfoApi, sourcesApi, type ApiSource, type MxlFlowListing } from '@/lib/api'
++import { useProductionsStore } from '@/store/productions.store'
++import { useSourcesStore } from '@/store/sources.store'
++import { SourcesPanel } from './SourcesPanel'
++
++const V = '1a2b3c4d-0000-4000-8000-000000000001'
++const A = '5e6f7a8b-0000-4000-8000-000000000002'
++
++const CAMERA: ApiSource = {
++  id: 'mxl-1',
++  name: 'Camera A',
++  address: '',
++  streamType: 'mxl',
++  status: 'inactive',
++  mxl: { videoFlowId: V, audioFlowId: A, domain: '/run/mxl', delayMs: 200 },
++  health: 'healthy',
++}
++
++const LISTING: MxlFlowListing = {
++  configured: true,
++  available: true,
++  domain: '/run/mxl',
++  flows: [
++    { id: V, format: 'video', width: 1280, height: 720, rate: '25', label: 'Camera A', writerActive: true },
++    { id: A, format: 'audio', sampleRate: '48000', channels: 2, label: 'Camera A sound', writerActive: true },
++  ],
++}
++
++function setup(sources: ApiSource[] = [CAMERA], listing: MxlFlowListing | Error = LISTING) {
++  vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addEventListener: () => {}, removeEventListener: () => {} }))
++  vi.spyOn(sourcesApi, 'list').mockResolvedValue(sources)
++  vi.spyOn(sourcesApi, 'audioStreams').mockResolvedValue({ discovery: 'unavailable', reason: 'no-live-flow', streams: [] } as never)
++  vi.spyOn(gatewaysApi, 'list').mockResolvedValue([])
++  vi.spyOn(serverInfoApi, 'get').mockResolvedValue(null as never)
++  vi.spyOn(mxlApi, 'flows').mockImplementation(() => (listing instanceof Error ? Promise.reject(listing) : Promise.resolve(listing)))
++  useSourcesStore.setState({ sources: [], isLoading: false, lastFetchedAt: Date.now() })
++  useProductionsStore.setState({ productions: [] })
++}
++
++beforeEach(() => setup())
++
++afterEach(() => {
++  cleanup()
++  vi.restoreAllMocks()
++  vi.unstubAllGlobals()
++})
++
++async function openNewMxlDialog() {
++  render(<SourcesPanel />)
++  await screen.findByText('Camera A')
++  fireEvent.click(screen.getByRole('button', { name: '+ New Source' }))
++  fireEvent.click(await screen.findByRole('button', { name: 'MXL' }))
++  fireEvent.change(screen.getAllByRole('textbox')[0]!, { target: { value: 'Camera B' } })
++}
++
++describe('MXL source row', () => {
++  it('shows the flows, the domain, the delay and the health', async () => {
++    render(<SourcesPanel />)
++    expect(await screen.findByText(/video 1a2b3c4d/)).toBeTruthy()
++    expect(screen.getByText(/audio 5e6f7a8b/)).toBeTruthy()
++    expect(screen.getByText('/run/mxl')).toBeTruthy()
++    expect(screen.getByText('200 ms')).toBeTruthy()
++    expect(screen.getByText('HEALTHY')).toBeTruthy()
++  })
++
++  it.each([
++    ['down', 'DOWN'],
++    ['unknown', 'UNKNOWN'],
++  ] as const)('shows a source whose health is %s as %s', async (health, label) => {
++    cleanup()
++    vi.restoreAllMocks()
++    setup([{ ...CAMERA, health }])
++    render(<SourcesPanel />)
++    expect(await screen.findByText(label)).toBeTruthy()
++  })
++
++  it('shows no health badge when the backend sent none', async () => {
++    cleanup()
++    vi.restoreAllMocks()
++    setup([{ ...CAMERA, health: undefined }])
++    render(<SourcesPanel />)
++    await screen.findByText('Camera A')
++    expect(screen.queryByText('HEALTHY')).toBeNull()
++    expect(screen.queryByText('UNKNOWN')).toBeNull()
++  })
++})
++
++describe('New MXL source', () => {
++  it('creates the source with its flows, an empty address and no latency', async () => {
++    const create = vi.spyOn(sourcesApi, 'create').mockResolvedValue({ ...CAMERA, id: 'mxl-2', name: 'Camera B' })
++    await openNewMxlDialog()
++    fireEvent.change(screen.getByLabelText(/Video flow/), { target: { value: V.toUpperCase() } })
++    fireEvent.change(screen.getByLabelText(/Audio flow/), { target: { value: A } })
++    fireEvent.change(screen.getByLabelText(/Delay/), { target: { value: '300' } })
++    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
++    await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
++    const body = create.mock.calls[0]![0]
++    expect(body).toMatchObject({ name: 'Camera B', streamType: 'mxl', address: '', mxl: { videoFlowId: V, audioFlowId: A, delayMs: 300 } })
++    expect(body).not.toHaveProperty('latency')
++    expect(create.mock.calls[0]![1]).toEqual({ quiet: true })
++    await waitFor(() => expect(screen.queryByText('New Source')).toBeNull())
++  })
++
++  it('reads the list again after creating, so the health shows at once', async () => {
++    const list = vi.mocked(sourcesApi.list)
++    vi.spyOn(sourcesApi, 'create').mockResolvedValue({ ...CAMERA, id: 'mxl-2', name: 'Camera B', health: undefined })
++    await openNewMxlDialog()
++    fireEvent.change(screen.getByLabelText(/Video flow/), { target: { value: V } })
++    const before = list.mock.calls.length
++    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
++    await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(before))
++  })
++
++  it('refuses a flow id that is not a UUID, inline, without calling the backend', async () => {
++    const create = vi.spyOn(sourcesApi, 'create')
++    await openNewMxlDialog()
++    fireEvent.change(screen.getByLabelText(/Video flow/), { target: { value: 'camera-a' } })
++    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
++    expect(await screen.findByText('The video flow id must be a UUID.')).toBeTruthy()
++    expect(create).not.toHaveBeenCalled()
++  })
++
++  it('refuses a source with no flow at all', async () => {
++    const create = vi.spyOn(sourcesApi, 'create')
++    await openNewMxlDialog()
++    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
++    expect(await screen.findByText('Enter a video flow id, an audio flow id, or both.')).toBeTruthy()
++    expect(create).not.toHaveBeenCalled()
++  })
++
++  it('keeps the dialog open with the backend reason when the source is refused', async () => {
++    vi.spyOn(sourcesApi, 'create').mockRejectedValue(new ApiError('mxl: delayMs: Number must be less than or equal to 10000', 400))
++    await openNewMxlDialog()
++    fireEvent.change(screen.getByLabelText(/Video flow/), { target: { value: V } })
++    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
++    expect(await screen.findByRole('alert')).toBeTruthy()
++    expect(screen.getByText(/delayMs/)).toBeTruthy()
++    expect(screen.getByLabelText(/Video flow/)).toBeTruthy()
++  })
++
++  it('offers the flows on the host as suggestions, by kind', async () => {
++    const view = render(<SourcesPanel />)
++    await screen.findByText('Camera A')
++    fireEvent.click(screen.getByRole('button', { name: '+ New Source' }))
++    fireEvent.click(await screen.findByRole('button', { name: 'MXL' }))
++    await waitFor(() => expect(document.querySelectorAll('datalist option').length).toBe(2))
++    const lists = Array.from(document.querySelectorAll('datalist'))
++    expect(lists.map((l) => Array.from(l.querySelectorAll('option')).map((o) => o.value))).toEqual([[V], [A]])
++    view.unmount()
++  })
++
++  it('says so when the host has no flow list, and still takes typed ids', async () => {
++    cleanup()
++    vi.restoreAllMocks()
++    setup([CAMERA], { configured: false, available: false, flows: [] })
++    await openNewMxlDialog()
++    expect(await screen.findByText('This server has no flow list; type the flow ids.')).toBeTruthy()
++    expect(document.querySelectorAll('datalist').length).toBe(0)
++  })
++
++  it('says so when the flow list cannot be read', async () => {
++    cleanup()
++    vi.restoreAllMocks()
++    setup([CAMERA], new ApiError('MXL flow registry could not be read', 502))
++    await openNewMxlDialog()
++    expect(await screen.findByText('The list of flows could not be read; type the flow ids.')).toBeTruthy()
++  })
++
++  it('warns that a flow nobody writes has no writer, and that an unknown id is not on the host', async () => {
++    cleanup()
++    vi.restoreAllMocks()
++    setup([CAMERA], { ...LISTING, flows: [{ ...LISTING.flows[0]!, writerActive: false }] })
++    await openNewMxlDialog()
++    fireEvent.change(screen.getByLabelText(/Video flow/), { target: { value: V } })
++    expect(await screen.findByText('This flow exists, but nothing is writing it.')).toBeTruthy()
++    fireEvent.change(screen.getByLabelText(/Audio flow/), { target: { value: A } })
++    expect(await screen.findByText(/no flow with this id exists on the host yet/)).toBeTruthy()
++  })
++})
++
++describe('Edit MXL source', () => {
++  async function openEdit() {
++    render(<SourcesPanel />)
++    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
++    await screen.findByText('Edit Source')
++  }
++
++  it('starts from the stored flows, delay and domain', async () => {
++    await openEdit()
++    expect((screen.getByLabelText(/Video flow/) as HTMLInputElement).value).toBe(V)
++    expect((screen.getByLabelText(/Audio flow/) as HTMLInputElement).value).toBe(A)
++    expect((screen.getByLabelText(/Delay/) as HTMLInputElement).value).toBe('200')
++    expect((screen.getByLabelText(/Domain/) as HTMLInputElement).value).toBe('/run/mxl')
++  })
++
++  it('PATCHes the changed delay with the flows, and closes', async () => {
++    const update = vi.spyOn(sourcesApi, 'update').mockResolvedValue({ ...CAMERA, mxl: { ...CAMERA.mxl!, delayMs: 500 } })
++    await openEdit()
++    fireEvent.change(screen.getByLabelText(/Delay/), { target: { value: '500' } })
++    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
++    await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
++    expect(update.mock.calls[0]![1]).toEqual({ name: 'Camera A', mxl: { videoFlowId: V, audioFlowId: A, domain: '/run/mxl', delayMs: 500 } })
++    expect(update.mock.calls[0]![2]).toEqual({ quiet: true })
++    await waitFor(() => expect(screen.queryByText('Edit Source')).toBeNull())
++    expect(useSourcesStore.getState().sources[0]?.mxl?.delayMs).toBe(500)
++  })
++
++  it('drops the delay from the PATCH when the field is emptied', async () => {
++    const update = vi.spyOn(sourcesApi, 'update').mockResolvedValue({ ...CAMERA, mxl: { videoFlowId: V, audioFlowId: A, domain: '/run/mxl' } })
++    await openEdit()
++    fireEvent.change(screen.getByLabelText(/Delay/), { target: { value: '' } })
++    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
++    await waitFor(() => expect(update).toHaveBeenCalledTimes(1))
++    expect(update.mock.calls[0]![1]).toEqual({ name: 'Camera A', mxl: { videoFlowId: V, audioFlowId: A, domain: '/run/mxl' } })
++  })
++
++  it('refuses a bad delay inline and does not PATCH', async () => {
++    const update = vi.spyOn(sourcesApi, 'update')
++    await openEdit()
++    fireEvent.change(screen.getByLabelText(/Delay/), { target: { value: '20000' } })
++    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
++    expect(await screen.findByText(/The delay must be a whole number of milliseconds/)).toBeTruthy()
++    expect(update).not.toHaveBeenCalled()
++    expect(screen.getByText('Edit Source')).toBeTruthy()
++  })
++
++  it('keeps the dialog open with the backend reason when the PATCH is refused', async () => {
++    vi.spyOn(sourcesApi, 'update').mockRejectedValue(new ApiError('Source is in an active production', 409))
++    await openEdit()
++    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
++    const dialog = screen.getByText('Edit Source').closest('div')!.parentElement!
++    expect(await within(dialog.parentElement!).findByText(/active production/)).toBeTruthy()
++    expect(screen.getByText('Edit Source')).toBeTruthy()
++  })
++})
+diff --git a/src/pages/SetupPage/SourcesPanel.tsx b/src/pages/SetupPage/SourcesPanel.tsx
+index 426f51c..6613fbc 100644
+--- a/src/pages/SetupPage/SourcesPanel.tsx
++++ b/src/pages/SetupPage/SourcesPanel.tsx
+@@ -4,12 +4,15 @@ import { useProductionsStore } from '@/store/productions.store'
+ import { useProductionStore } from '@/store/production.store'
+ import { useGatewaysStore } from '@/store/gateways.store'
+ import { refreshServerInfo, useServerInfo } from '@/hooks/useServerInfo'
+-import { ApiError, sourcesApi, type AudioStreamsResponse, type HtmlSourceAuth, type HtmlSourceAuthInput, type SrtConnect, type StreamType } from '@/lib/api'
++import { ApiError, sourcesApi, type AudioStreamsResponse, type HtmlSourceAuth, type HtmlSourceAuthInput, type MxlSourceSettings, type SrtConnect, type StreamType } from '@/lib/api'
+ import { openHtmlAuthPopup, originOf, maskCredential } from '@/lib/htmlSourceAuthPopup'
+ import { heartbeatAge, indexGatewaysBySource } from '@/lib/gateway'
+ import { DEFAULT_RELAY, bareQueryKeyError, buildListenerAddress, buildRelayAddress, chosenRelay, dialInAddress, dialInUnknownReason, isCallerAddress, listenerEditAddress, listenerPort, maskedPassphraseError, offeredDirection, passphraseError, passphraseOf, relayAddressPatch, relayNameOf, rendezvousError, srtConnectWarningText, srtDirection, srtRowLabel, srtSaveErrorMessage, stripPassphrase, type SrtDirection } from '@/lib/srt'
+ import { EFP_AUDIO_STREAM_NOTE, audioStreamIndexPatch, efpIgnoredAudioStreamNote, newSourceAudioStreamIndex, supportsAudioStreamSelection } from '@/lib/audio-stream-index'
+ import { Button } from '@/components/ui/Button'
++import { MxlHealth } from '@/components/ui/MxlHealth'
++import { MxlFlowFields } from '@/components/ui/MxlFlowFields'
++import { emptyMxlForm, mxlFormFrom, mxlSummary, mxlTitle, parseSourceFlows, type MxlFormValues } from '@/lib/mxl'
+ import { StatusDot } from '@/components/ui/StatusDot'
+ import { Modal } from '@/components/ui/Modal'
+ import { InlineCopyButton } from '@/components/ui/InlineCopyButton'
+@@ -35,6 +38,7 @@ const STREAM_TYPE_LABELS: Record<StreamType, string> = {
+   test2: 'Colors',
+   html: 'HTML',
+   clip: 'Clip',
++  mxl: 'MXL',
+ }
+ 
+ const STREAM_TYPE_HAS_ADDRESS: Record<StreamType, boolean> = {
+@@ -45,6 +49,7 @@ const STREAM_TYPE_HAS_ADDRESS: Record<StreamType, boolean> = {
+   test2: false,
+   html: true,
+   clip: false,
++  mxl: false,
+ }
+ 
+ const STREAM_TYPE_HAS_LATENCY: Record<StreamType, boolean> = {
+@@ -55,9 +60,10 @@ const STREAM_TYPE_HAS_LATENCY: Record<StreamType, boolean> = {
+   test2: false,
+   html: false,
+   clip: false,
++  mxl: false,
+ }
+ 
+-const CREATABLE_STREAM_TYPES: StreamType[] = ['srt', 'efp', 'html', 'clip']
++const CREATABLE_STREAM_TYPES: StreamType[] = ['srt', 'efp', 'html', 'clip', 'mxl']
+ 
+ function isSrt(t: StreamType): boolean {
+   return t === 'srt' || t === 'efp'
+@@ -149,6 +155,8 @@ interface EditState {
+   authHeaderValue: string
+   /** HTML auth: whether a credential is already stored server-side (masked echo). */
+   authHasStoredValue: boolean
++  /** MXL: the flows as typed, from the stored ones when the dialog opened. */
++  mxl: MxlFormValues
+ }
+ 
+ export function SourcesPanel() {
+@@ -203,6 +211,8 @@ export function SourcesPanel() {
+   const [newAudioStreamIndex, setNewAudioStreamIndex] = useState('0')
+   const [newAudioStreamError, setNewAudioStreamError] = useState<string | null>(null)
+   const [newClipRef, setNewClipRef] = useState<ClipRefState>({ ...emptyClipRef })
++  const [newMxl, setNewMxl] = useState<MxlFormValues>({ ...emptyMxlForm })
++  const [newMxlError, setNewMxlError] = useState<string | null>(null)
+   const [addAddressError, setAddAddressError] = useState<string | null>(null)
+   const [editAddressError, setEditAddressError] = useState<string | null>(null)
+   // Latency range errors (studio#242) and a failed Edit Source PATCH, shown
+@@ -275,6 +285,8 @@ export function SourcesPanel() {
+     setNewAudioStreamIndex('0')
+     setNewAudioStreamError(null)
+     setNewClipRef({ ...emptyClipRef })
++    setNewMxl({ ...emptyMxlForm })
++    setNewMxlError(null)
+     setAddAddressError(null)
+     setAddLatencyError(null)
+     setNewAuthEnabled(false)
+@@ -303,6 +315,29 @@ export function SourcesPanel() {
+       setAddOpen(false)
+       return
+     }
++    if (newStreamType === 'mxl') {
++      const flows = parseSourceFlows(newMxl)
++      if (!flows.ok) { setNewMxlError(flows.error); return }
++      setAddSaveError(null)
++      try {
++        await addSource({
++          name: newName.trim(),
++          address: '',
++          streamType: 'mxl',
++          status: 'inactive',
++          color: '#27272a',
++          mxl: flows.value,
++        }, { quiet: true })
++      } catch (err) {
++        setAddSaveError(err instanceof ApiError ? saveErrorMessage(err) : 'Could not create the source.')
++        return
++      }
++      // The create response carries no health; read the list now rather than at the next 15 s poll.
++      void fetchAll()
++      resetAdd()
++      setAddOpen(false)
++      return
++    }
+     // HTML auth in New Source (studio#154 item 3): same "don't silently
+     // discard" rule as Edit — checking Interactive with no credential entered
+     // blocks rather than creating a source that looks configured but isn't.
+@@ -371,7 +406,7 @@ export function SourcesPanel() {
+     setAddOpen(false)
+   }
+ 
+-  function openEdit(src: { id: string; name: string; address?: string; latency?: number; audioStreamIndex?: number; streamType: StreamType; auth?: HtmlSourceAuth; connect?: SrtConnect }) {
++  function openEdit(src: { id: string; name: string; address?: string; latency?: number; audioStreamIndex?: number; streamType: StreamType; auth?: HtmlSourceAuth; connect?: SrtConnect; mxl?: MxlSourceSettings }) {
+     const stored = src.address ?? ''
+     const storedDirection = isSrt(src.streamType) ? srtDirection(stored) : null
+     const direction: SrtDirection = storedDirection ?? 'caller'
+@@ -401,6 +436,7 @@ export function SourcesPanel() {
+       authHeaderName: src.auth?.header?.name ?? DEFAULT_HEADER_NAME,
+       authHeaderValue: '',
+       authHasStoredValue: storedValueSet,
++      mxl: mxlFormFrom(src.mxl),
+     })
+     setEditAddressError(null)
+     setEditLatencyError(null)
+@@ -465,6 +501,12 @@ export function SourcesPanel() {
+       })
+       return
+     }
++    if (editTarget.streamType === 'mxl') {
++      const flows = parseSourceFlows(editTarget.mxl)
++      if (!flows.ok) { setEditAddressError(flows.error); return }
++      await saveEdit(editTarget.id, { name: editTarget.name.trim(), mxl: flows.value })
++      return
++    }
+     // HTML auth (studio#154): the "Interactive (Popup)" checkbox has no backend
+     // field of its own — it only means "a header-mode credential is stored". The
+     // main Save previously PATCHed only name/address/latency, so checking the
+@@ -673,6 +715,7 @@ export function SourcesPanel() {
+                   <span className="text-xs font-mono px-1.5 py-0.5 rounded bg-[--color-surface-raised] text-[--color-text-muted] uppercase">
+                     {STREAM_TYPE_LABELS[src.streamType]}
+                   </span>
++                  {src.streamType === 'mxl' && <MxlHealth status={src.health} kind="source" />}
+                   {gatewayOwned && (
+                     <span
+                       className="text-xs font-mono px-1.5 py-0.5 rounded bg-indigo-900 text-indigo-200 border border-indigo-700"
+@@ -698,6 +741,13 @@ export function SourcesPanel() {
+                   </span>
+                 )}
+                 {isSrt(src.streamType) && <SrtWarning text={srtConnectWarningText(src.connect)} />}
++                {src.streamType === 'mxl' && (
++                  <span className="text-xs text-[--color-text-muted] font-mono truncate block" title={mxlTitle(src.mxl)}>
++                    {mxlSummary(src.mxl)}
++                    {src.mxl?.domain && <span className="ml-2 opacity-60">{src.mxl.domain}</span>}
++                    {src.mxl?.delayMs !== undefined && <span className="ml-2 opacity-60">{src.mxl.delayMs} ms</span>}
++                  </span>
++                )}
+                 {gatewayOffline && (
+                   <span className="text-xs text-yellow-400 block mt-0.5">
+                     offline gateway{gateway?.lastSeenAt ? ` — last seen ${heartbeatAge(gateway.lastSeenAt)}` : ' — never seen'}
+@@ -855,6 +905,14 @@ export function SourcesPanel() {
+                 {editAddressError && <p className="text-xs text-red-400 mt-1">{editAddressError}</p>}
+               </div>
+             )}
++            {editTarget.streamType === 'mxl' && (
++              <MxlFlowFields
++                kind="source"
++                value={editTarget.mxl}
++                onChange={(mxl) => { setEditTarget({ ...editTarget, mxl }); setEditAddressError(null) }}
++                error={editAddressError}
++              />
++            )}
+             {editTarget.streamType === 'html' && (
+               <div className="flex flex-col gap-2 rounded border border-[--color-border] bg-[--color-surface-2] p-3">
+                 <label className="flex items-center gap-2 cursor-pointer">
+@@ -1067,6 +1125,7 @@ export function SourcesPanel() {
+                     setNewStreamType(t)
+                     setNewAddress('')
+                     setNewClipRef({ ...emptyClipRef })
++                    setNewMxlError(null)
+                     setAddAddressError(null)
+                     setNewAudioStreamIndex('0')
+                     setNewAudioStreamError(null)
+@@ -1136,6 +1195,14 @@ export function SourcesPanel() {
+               {addAddressError && <p className="text-xs text-red-400 mt-1">{addAddressError}</p>}
+             </div>
+           )}
++          {newStreamType === 'mxl' && (
++            <MxlFlowFields
++              kind="source"
++              value={newMxl}
++              onChange={(mxl) => { setNewMxl(mxl); setNewMxlError(null) }}
++              error={newMxlError}
++            />
++          )}
+           {newStreamType === 'html' && (
+             <div className="flex flex-col gap-2 rounded border border-[--color-border] bg-[--color-surface-2] p-3">
+               <label className="flex items-center gap-2 cursor-pointer">
+diff --git a/src/store/sources.store.ts b/src/store/sources.store.ts
+index 83959ed..3dc56c2 100644
+--- a/src/store/sources.store.ts
++++ b/src/store/sources.store.ts
+@@ -1,7 +1,7 @@
+ import { create } from 'zustand'
+ import { immer } from 'zustand/middleware/immer'
+ import { devtools } from 'zustand/middleware'
+-import { sourcesApi, type ApiSource, type HtmlSourceAuth, type HtmlSourceAuthInput, type SrtConnect, type StreamType } from '@/lib/api'
++import { sourcesApi, type ApiSource, type HtmlSourceAuth, type HtmlSourceAuthInput, type MxlSourceSettings, type OutputStatus, type SrtConnect, type StreamType } from '@/lib/api'
+ 
+ export type SourceStatus = 'active' | 'inactive'
+ 
+@@ -25,6 +25,10 @@ export interface Source {
+    * never present — only `header.valueSet` echoes that one is stored.
+    */
+   auth?: HtmlSourceAuth
++  /** `mxl` sources: the flows read. */
++  mxl?: MxlSourceSettings
++  /** `mxl` sources: whether a process writes the flows; read-only, as old as the last fetch. */
++  health?: OutputStatus
+ }
+ 
+ interface SourcesState {
+@@ -48,7 +52,7 @@ interface SourcesActions {
+    * `quiet` suppresses the global error toast, for callers that show the
+    * failure inline themselves (the Edit Source dialog, studio#242).
+    */
+-  updateSource: (id: string, fields: Partial<Pick<Source, 'name' | 'address' | 'latency' | 'audioStreamIndex'>> & { auth?: HtmlSourceAuthInput }, opts?: { quiet?: boolean }) => Promise<void>
++  updateSource: (id: string, fields: Partial<Pick<Source, 'name' | 'address' | 'latency' | 'audioStreamIndex' | 'mxl'>> & { auth?: HtmlSourceAuthInput }, opts?: { quiet?: boolean }) => Promise<void>
+   updateStatus: (id: string, status: SourceStatus) => Promise<void>
+   /**
+    * Set/replace the HTML-source header credential (Design B). The credential
+@@ -75,6 +79,8 @@ function fromApi(s: ApiSource): Source {
+     gatewayId: s.gatewayId,
+     auth: s.auth,
+     connect: s.connect,
++    mxl: s.mxl,
++    health: s.health,
+   }
+ }
+ 
+@@ -145,6 +151,8 @@ export const useSourcesStore = create<SourcesState & SourcesActions>()(
+             // a stale cached value would otherwise re-derive the wrong checkbox
+             // state on reopen (studio#154).
+             source.auth = updated.auth
++            if (updated.mxl !== undefined) source.mxl = updated.mxl
++            source.health = updated.health
+           }
+         })
+       },
+-- 
+2.43.0
+
