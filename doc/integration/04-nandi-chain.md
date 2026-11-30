@@ -72,8 +72,10 @@ ms in 1 start of 10 (the others 20 to 48 ms of sound behind the picture).
   the reader's thread while the queue's own thread delivered the segment event that carries the offset, so for the sound the offset was
   sometimes lost.
 - **Fix** (`input/single.cpp`): the offset is set in a buffer probe on the queue's output pad, on the thread that delivers the buffers.
-  Test `tests/tests/mxl/input/15-start-sync` (a start is read ten times; it fails when flash and beep are more than 200 ms apart). **The
-  test has not been run yet.**
+  Test `tests/tests/mxl/input/15-start-sync` (a start is read ten times, or `STARTS`; it fails when flash and beep are more than 200 ms
+  apart). Run on 2026-11-30 on a copy of the tests in `utpl/transcoder-test:mxl`: on the installed engine, 30 starts, 3 failed (starts 19,
+  24 and 30, at 752 to 782 ms; the other 27 read -69 to -30 ms); on the fixed engine (scratch build), 30 starts all good (-40 to -3 ms),
+  and two more runs of 10 (-67 to -25 ms). The whole MXL input suite, `input/01` to `15`, passes on the fixed engine, 15 of 15.
 - **Verified in a scratch build of the engine**, not in the images (they and the running Nandi UI still have the fault): 30 starts, all good
   (sound 38 to 75 ms behind the picture, median 57); then 10 starts of each engine alternating against one camera: installed median 38 ms
   (28 to 64), fixed median 35 ms (25 to 55), so the fix adds no delay.
@@ -118,7 +120,7 @@ through the API alone stops after five minutes. The test stack sets 3600; a depl
 ## Open
 
 - Repeated pictures from the mixer, more under load: cause not found.
-- Lip-sync: 36 to 103 ms of late sound in the chain, cause not traced. The engine fix is built in a scratch build only; test 15 not run; images and the Nandi UI not rebuilt.
+- Lip-sync: 36 to 103 ms of late sound in the chain, cause not traced. The engine fix is run in a scratch build only (test 15 and the whole MXL input suite pass on it); images and the Nandi UI not rebuilt.
 - The HLS renditions' media sequence numbers drift apart (3 apart after 12 minutes). Not looked into.
 - The ad-marker check failed once in eight full runs: the return cue gave no `CUE-IN` and one section on SRT. The log was not kept. The
   test now waits for a locked event database and reports a failed insert. Then 25 rounds: 24 passed; the one that failed was the test's

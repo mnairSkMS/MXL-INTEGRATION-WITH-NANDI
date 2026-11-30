@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sound and picture of an MXL input stay together at every start. The input moves both flows onto the channel's time by one
-# shift; when the shift of one flow was lost on the way (1 start in 10 in a lab run, until the offset was set from the
+# shift; when the shift of one flow was lost on the way (3 starts in 30 on the installed engine, until the offset was set from the
 # queue's own thread), that flow ran most of a second away from the other for as long as the channel ran.
 #
 # Channel A publishes a source through its input tap; channel B reads the two flows and is started STARTS (10) times. The
