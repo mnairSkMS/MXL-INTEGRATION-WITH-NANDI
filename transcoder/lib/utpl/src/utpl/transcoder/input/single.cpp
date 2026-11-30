@@ -1639,7 +1639,7 @@ struct transcoder::SingleInput::MxlWatch {
         GstClockTime        delay = 0;
         std::mutex          guard;                      // protects what follows up to `shift`, and the members of the flows marked (guard)
         std::atomic<bool>   known { false };
-        std::atomic<int>    generation { 0 };
+        std::atomic<int>    generation { 0 };           // counts the shifts set; each flow's queue applies the latest
         std::atomic<gint64> shift { 0 };
         int                 round = 0;                  // (guard) which watch of the flows this is: it starts again when the writer comes back
         gint64              learnStart = 0;             // (guard) g_get_monotonic_time() of the first buffer of the round
@@ -1659,7 +1659,7 @@ struct transcoder::SingleInput::MxlWatch {
         std::shared_ptr<Timeline>  timeline;
         GstSegment                 segment;
         bool                       haveSegment = false;
-        int                        applied     = 0;        // the generation of the timeline last applied to the target
+        int                        applied     = 0;        // the generation of the timeline last applied to the target (target's thread only)
 
         int                        learnRound  = -1;       // (timeline guard) the round in which learnedAge was noted
         gint64                     learnedAge  = 0;        // (timeline guard) the greatest age of a buffer on arrival in that round, in nanoseconds
@@ -1761,6 +1761,33 @@ void transcoder::SingleInput::_createMxlFlows(pipeline::BinPtr &srcBin, const st
         gst_object_ref(flow->target);
         gst_segment_init(&flow->segment, GST_FORMAT_UNDEFINED);
 
+        // The shift is set on the queue's output from the queue's own thread. That thread also delivers the segment that
+        // carries the offset: set from the reader's thread while the segment was on its way, the offset could be lost, and one
+        // flow of the input then ran without it (the sound of a programme most of a second away from its picture, from the
+        // start of the channel on). A changed offset takes effect with the next buffer, so the one in hand is left out.
+        gst_pad_add_probe(
+            flow->target,
+            GST_PAD_PROBE_TYPE_BUFFER,
+            +[](GstPad *pad, GstPadProbeInfo *, gpointer data) -> GstPadProbeReturn {
+                const auto flow = static_cast<std::weak_ptr<MxlWatch::Flow> *>(data)->lock();
+
+                if (flow && flow->timeline->known && flow->applied != flow->timeline->generation) {
+                    flow->applied = flow->timeline->generation;
+
+                    gst_pad_set_offset(pad, flow->timeline->shift);
+
+                    return GST_PAD_PROBE_DROP;
+                }
+
+                return GST_PAD_PROBE_OK;
+            },
+            // weak: the flow holds this pad, so a strong reference from its probe would keep both for ever
+            new std::weak_ptr<MxlWatch::Flow>(flow),
+            +[](gpointer data) {
+                delete static_cast<std::weak_ptr<MxlWatch::Flow> *>(data);
+            }
+        );
+
         gst_pad_add_probe(
             (*src->getPad("src"))->get(),
             (GstPadProbeType) (GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM),
@@ -1853,12 +1880,6 @@ void transcoder::SingleInput::_createMxlFlows(pipeline::BinPtr &srcBin, const st
                             timeline.input, ages, timeline.delay / GST_MSECOND
                         );
                     }
-                }
-
-                if (flow.applied != timeline.generation) {
-                    flow.applied = timeline.generation;
-
-                    gst_pad_set_offset(flow.target, timeline.shift);
                 }
 
                 if (measured) {
