@@ -17,7 +17,8 @@ changed by the patch).
 The blocks are a patch on Strom `0df2e4b`: [docker/strom-mxl/patches/](../../docker/strom-mxl/patches/). It was exported from the local
 Strom branch `nandi-mxl-blocks`; nothing was pushed upstream. [docker/strom-mxl/build.sh](../../docker/strom-mxl/build.sh) clones Strom at the
 pin, applies the patches, builds Strom's own image, then adds MXL (`strom-mxl:0df2e4b-mxlblocks-mxl1.1.0`).
-[docker/strom-mxl/dev.Dockerfile](../../docker/strom-mxl/dev.Dockerfile) is Strom's CI image plus MXL, for running Strom's tests.
+Patch 0001 is the blocks; patch 0002 (2026-11-30, commit `3ac93834` on that branch) is the two fixes below, and both are in the image built
+from 2026-11-27. [docker/strom-mxl/dev.Dockerfile](../../docker/strom-mxl/dev.Dockerfile) is Strom's CI image plus MXL, for running Strom's tests.
 
 ## The blocks
 
@@ -60,6 +61,22 @@ Docker gives an empty volume the owner and mode of the image's directory at the 
 `Permission denied`. The image no longer creates the directory ([docker/strom-mxl/Dockerfile](../../docker/strom-mxl/Dockerfile)); checked:
 mounting it leaves the volume's mode alone. This is very likely why the camera writers sometimes died on 2026-11-26: it depends on which
 container mounts the empty volume first.
+
+## Found on 2026-11-27: MXL Input dropped delayed media at 1080p
+
+The input holds its media for `delay_ms` in an `appsrc` that was limited to 20 MB of video (a constant of Strom's other inputs), under four
+1080p v210 frames of 5.5 MB. With a consumer that waits for each frame's time (one camera through MXL Input straight to MXL Output),
+about 1 slot in 6 was written at the default 500 ms; at 40, 100 and 200 ms all were. The `appsrc` is now limited by time, `delay_ms` plus
+500 ms. After the change, 200, 500 and 1000 ms wrote all 3,000 slots of two minutes. A delay of 500 ms costs about 70 MB per 1080p input.
+Regression test: `mxl_input_holds_its_delay_of_1080p_without_losing_frames` (46 of 75 frames before, all after). The earlier tests used
+320×180 frames and a sink that did not wait.
+
+## Found on 2026-11-27: MXL Output could stop the flow as audio started
+
+A live `audiomixer` can begin with two buffers that overlap. An MXL flow takes samples in order only, so `libmxl` refuses the second and
+`mxlsink` turns that into an error of the whole flow. `mxl_output_keeps_a_stereo_mix_stereo` failed 23 times in 100 for this reason (it
+had passed by luck). The block now has `audiorate` (no tolerance) in front of the sink: 0 failures in 100, and 0 in 20 runs of all the MXL
+tests. Not seen in any activation of the full chain, which has the same mixer.
 
 ## The flow check
 

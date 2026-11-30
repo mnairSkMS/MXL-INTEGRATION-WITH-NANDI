@@ -4,12 +4,14 @@
 chain_check.py picture <file>          size, rate, mean colour, and camera A's moving box frame by frame
 chain_check.py sound <file>            level of camera A's tone (left) and camera B's (right), and breaks
 chain_check.py lipsync <file>          white flash against beep, picture minus sound
-chain_check.py flow <file>             the box in pictures read straight from an MXL flow (raw 320x180 RGB)
+chain_check.py flowsync <log>          the same read straight from a pair of MXL flows (gst-launch -m output)
+chain_check.py flow <file|->           the box in pictures read straight from an MXL flow (raw 320x180 RGB)
 Prints one line; exit status 1 when it is not what the cameras send.
 """
 import array
 import json
 import math
+import re
 import subprocess
 import sys
 
@@ -50,6 +52,37 @@ def max_gap_ms(path, stream):
     return max((b - a for a, b in zip(t, t[1:])), default=0) * 1000
 
 
+def flowsync(path):
+    """The log of `gst-launch-1.0 -m` reading a video and an audio flow in one pipeline, with videoanalyse and a 1 ms
+    level meter: both flows' times are on one clock there, so flash against beep is what the flows themselves say."""
+    flashes, beeps, lit, loud = [], [], True, True
+    for line in open(path, errors="replace"):
+        m = re.search(r"GstVideoAnalyse.*?running-time=\(guint64\)(\d+).*?luma-average=\(double\)([0-9.e+-]+)", line)
+        if m:
+            now = float(m[2]) > 0.45
+            if now and not lit:
+                flashes.append(int(m[1]) / 1e9)
+            lit = now
+            continue
+        m = re.search(r"level, endtime=.*?running-time=\(guint64\)(\d+).*?rms=\(GValueArray\)< ?([-0-9.e+inf]+)", line)
+        if m:
+            now = float(m[2]) > -30
+            if now and not loud:
+                beeps.append(int(m[1]) / 1e9)
+            loud = now
+    report(flashes, beeps)
+
+
+def report(flashes, beeps):
+    d = sorted((f - min(beeps, key=lambda b: abs(b - f))) * 1000 for f in flashes) if beeps else []
+    d = [x for x in d if abs(x) < 500]
+    if len(d) < 3:
+        sys.exit(f"only {len(d)} flash and beep pairs ({len(flashes)} flashes, {len(beeps)} beeps)")
+    median = d[len(d) // 2]
+    print(f"picture minus sound: median {median:+.0f} ms, {d[0]:+.0f}..{d[-1]:+.0f} ms over {len(d)} pairs")
+    sys.exit(0 if abs(median) <= 80 else 1)
+
+
 def box_steps(positions):
     """How camera A's box moved from picture to picture: repeated, skipped, not found, and where."""
     steps = [(i + 1, (b - a) % BOX_STEPS) for i, (a, b) in enumerate(zip(positions, positions[1:]))
@@ -58,14 +91,14 @@ def box_steps(positions):
     skipped = sum(s - 1 for _, s in steps if s > 1)
     lost = sum(1 for p in positions if p is None)
     at = [i for i, s in steps if s != 1]
-    text = f"box: {repeated} repeated, {skipped} skipped, {lost} not found" + (f" (first at pictures {at[:8]})" if at else "")
+    text = f"box: {repeated} repeated, {skipped} skipped, {lost} not found" + (f" (first at pictures {at[:30]})" if at else "")
     return not (repeated or skipped or lost), text
 
 
 def flow(path):
     n = W * H * 3
     positions = []
-    with open(path, "rb") as f:
+    with (sys.stdin.buffer if path == "-" else open(path, "rb")) as f:
         while len(picture_bytes := f.read(n)) == n:
             positions.append(box_position(picture_bytes))
     if not positions:
@@ -143,13 +176,7 @@ def lipsync(path):
             quiet = 0
         else:
             quiet += 1
-    d = sorted((f - min(beeps, key=lambda b: abs(b - f))) * 1000 for f in flashes) if beeps else []
-    d = [x for x in d if abs(x) < 500]
-    if len(d) < 3:
-        sys.exit(f"only {len(d)} flash and beep pairs ({len(flashes)} flashes, {len(beeps)} beeps)")
-    median = d[len(d) // 2]
-    print(f"picture minus sound: median {median:+.0f} ms, {d[0]:+.0f}..{d[-1]:+.0f} ms over {len(d)} pairs")
-    sys.exit(0 if abs(median) <= 80 else 1)
+    report(flashes, beeps)
 
 
-{"picture": picture, "sound": sound, "lipsync": lipsync, "flow": flow}[sys.argv[1]](sys.argv[2])
+{"picture": picture, "sound": sound, "lipsync": lipsync, "flowsync": flowsync, "flow": flow}[sys.argv[1]](sys.argv[2])

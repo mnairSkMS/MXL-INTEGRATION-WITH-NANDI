@@ -8,7 +8,7 @@ start_stack() {  # CouchDB, Strom, the flow registry and OpenLive on NET, all sh
     docker run -d --name "couch-$$" --network "$NET" --network-alias couchdb -e COUCHDB_USER=admin -e COUCHDB_PASSWORD="$pw" "$COUCH" > /dev/null || exit 1
     CONTAINERS+=("couch-$$")
     [ "$STROM_GPU" = 1 ] && gpu=(--gpus all)
-    docker run -d --name "strom-$$" "${gpu[@]}" --network "$NET" --network-alias strom -v "$VOL:/run/mxl" "$STROM" > /dev/null || exit 1
+    docker run -d --name "strom-$$" "${gpu[@]}" -e GST_DEBUG="${STROM_GST_DEBUG:-}" --network "$NET" --network-alias strom -v "$VOL:/run/mxl" "$STROM" > /dev/null || exit 1
     CONTAINERS+=("strom-$$")
     docker run -d --name "registry-$$" --network "$NET" --network-alias registry --user 1000:1000 -v "$VOL:/run/mxl:ro" \
         -v "$ROOT/api/src/transcoder_api/services:/svc:ro" --entrypoint python3 "$NANDI" -c '

@@ -1,0 +1,214 @@
+From 3ac938340e04505e1876cba2395707c1d2b0d230 Mon Sep 17 00:00:00 2001
+From: mnairSkMS <309693688+mnairSkMS@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 18:08:44 +0530
+Subject: [PATCH] fix(mxl): MXL Input keeps its delayed media; MXL Output trims
+ overlapping audio
+
+MXL Input held delayed media in an appsrc with a byte limit sized for
+compressed or small media. At 1080p v210 the 500 ms delay is about 70 MB, so
+frames were dropped before their time (1 slot in 6 written at 500 ms with no
+mixer). The appsrc is now limited by time, the delay plus 500 ms, with no byte
+limit.
+
+MXL Output put no guard before mxlsink on audio. An MXL flow takes samples in
+order only, and mxlsink turns a buffer that starts before the last one ended
+into an error of the whole flow; a live audiomixer can start with two such
+buffers. An audiorate with no tolerance now trims any overlap.
+
+Adds a 1080p test for the input.
+---
+ backend/src/blocks/builtin/mxl/input.rs  | 19 +++++----
+ backend/src/blocks/builtin/mxl/output.rs | 17 +++++++-
+ backend/tests/it/mxl_blocks_test.rs      | 52 +++++++++++++++++++++---
+ 3 files changed, 73 insertions(+), 15 deletions(-)
+
+diff --git a/backend/src/blocks/builtin/mxl/input.rs b/backend/src/blocks/builtin/mxl/input.rs
+index 6f7dfeee..289f45b5 100644
+--- a/backend/src/blocks/builtin/mxl/input.rs
++++ b/backend/src/blocks/builtin/mxl/input.rs
+@@ -31,7 +31,7 @@ use super::output::common_properties;
+ use super::{check_domain, domain_path, domain_property, flow_ids, mode};
+ use crate::blocks::{
+     live_bridge_appsrc, BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder,
+-    BusMessageConnectFn, APPSRC_MAX_BYTES_AUDIO, APPSRC_MAX_BYTES_VIDEO,
++    BusMessageConnectFn,
+ };
+ use crate::gst::SessionThreadConfig;
+ use gstreamer as gst;
+@@ -59,6 +59,9 @@ const STATS_EVERY: Duration = Duration::from_secs(30);
+ /// Default of `delay_ms`. A reader behind a 1080p writer on a busy host was
+ /// measured up to 669 ms late; 500 ms covers it in all but rare stalls.
+ pub(super) const DEFAULT_DELAY_MS: i64 = 500;
++/// Room in the block's appsrc beyond `delay_ms`, which it holds when the
++/// consumer takes each buffer at its time.
++const HEADROOM: gst::ClockTime = gst::ClockTime::from_mseconds(500);
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Kind {
+@@ -547,15 +550,17 @@ impl BlockBuilder for MxlInputBuilder {
+         let epoch = Instant::now();
+         let mut elements: Vec<(String, gst::Element)> = Vec::new();
+         let mut readers = Vec::new();
+-        for (kind, flow, max_bytes) in [
+-            (Kind::Video, video_flow, APPSRC_MAX_BYTES_VIDEO),
+-            (Kind::Audio, audio_flow, APPSRC_MAX_BYTES_AUDIO),
+-        ] {
++        for (kind, flow) in [(Kind::Video, video_flow), (Kind::Audio, audio_flow)] {
+             let Some(flow_id) = flow else { continue };
+             let id = format!("{}:{}", instance_id, kind.element());
+             // Leaks the oldest media when the flow cannot keep up: a live
+-            // source should show the newest frame, not a backlog.
+-            let appsrc = live_bridge_appsrc(max_bytes)
++            // source should show the newest frame, not a backlog. Limited by
++            // time, not bytes (0 = no byte limit): the delayed media waits
++            // here, and 500 ms of 1080p v210 is about 70 MB, so a byte limit
++            // sized for compressed or small media drops frames before their
++            // time.
++            let appsrc = live_bridge_appsrc(0)
++                .max_time(delay + HEADROOM)
+                 .name(&id)
+                 .leaky_type(gst_app::AppLeakyType::Downstream)
+                 .build();
+diff --git a/backend/src/blocks/builtin/mxl/output.rs b/backend/src/blocks/builtin/mxl/output.rs
+index fcbdd31a..0ddb5b82 100644
+--- a/backend/src/blocks/builtin/mxl/output.rs
++++ b/backend/src/blocks/builtin/mxl/output.rs
+@@ -10,8 +10,11 @@
+ //!   mixer's CPU compositor can emit v210 itself (`output_format`), and the
+ //!   converter then passes it through;
+ //! - audio: `audioconvert` → `audioresample` → 48 kHz interleaved Float32 →
+-//!   `mxlsink`, at the channel count that arrives; stereo when upstream can
+-//!   produce any count.
++//!   `audiorate` → `mxlsink`, at the channel count that arrives; stereo when
++//!   upstream can produce any count. `audiorate` is there because an MXL flow
++//!   takes samples in order only: a buffer that starts before the last one
++//!   ended is refused, and `mxlsink` turns that into an error of the whole
++//!   flow. A live `audiomixer` can start with two such buffers.
+ //!
+ //! An MXL writer does not wait for its readers: a reader that stalls or dies
+ //! loses grains from the ring, and the writer goes on. So the sink cannot hold
+@@ -24,6 +27,7 @@ use super::{check_domain, domain_path, domain_property, flow_ids, mode, mode_enu
+ use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
+ use crate::gst::download_front;
+ use gstreamer as gst;
++use gstreamer::prelude::*;
+ use std::collections::HashMap;
+ use strom_types::block::StreamMode;
+ use strom_types::{block::*, element::ElementPadRef, PropertyValue, *};
+@@ -154,6 +158,7 @@ impl BlockBuilder for MxlOutputBuilder {
+             let convert_id = format!("{}:audioconvert", instance_id);
+             let resample_id = format!("{}:audioresample", instance_id);
+             let caps_id = format!("{}:audio_caps", instance_id);
++            let rate_id = format!("{}:audiorate", instance_id);
+             let sink_id = format!("{}:audio_sink", instance_id);
+             links.push((
+                 ElementPadRef::pad(&convert_id, "src"),
+@@ -165,11 +170,19 @@ impl BlockBuilder for MxlOutputBuilder {
+             ));
+             links.push((
+                 ElementPadRef::pad(&caps_id, "src"),
++                ElementPadRef::pad(&rate_id, "sink"),
++            ));
++            links.push((
++                ElementPadRef::pad(&rate_id, "src"),
+                 ElementPadRef::pad(&sink_id, "sink"),
+             ));
+             elements.push((convert_id.clone(), make("audioconvert", &convert_id)?));
+             elements.push((resample_id.clone(), make("audioresample", &resample_id)?));
+             elements.push((caps_id.clone(), capsfilter(&caps_id, AUDIO_CAPS)?));
++            // No tolerance: an overlap of any size must be trimmed, not carried.
++            let rate = make("audiorate", &rate_id)?;
++            rate.set_property("tolerance", 0u64);
++            elements.push((rate_id, rate));
+             elements.push((sink_id.clone(), sink(&sink_id, flow, &domain, &label)?));
+         }
+ 
+diff --git a/backend/tests/it/mxl_blocks_test.rs b/backend/tests/it/mxl_blocks_test.rs
+index 9108826a..b8623d8b 100644
+--- a/backend/tests/it/mxl_blocks_test.rs
++++ b/backend/tests/it/mxl_blocks_test.rs
+@@ -83,10 +83,14 @@ fn reader(flow: &str, kind: &str) -> (gst::Pipeline, gst_app::AppSink) {
+ 
+ /// A live v210 writer of `flow`, outside any block.
+ fn video_writer(flow: &str) -> gst::Pipeline {
++    video_writer_sized(flow, 320, 180)
++}
++
++fn video_writer_sized(flow: &str, width: u32, height: u32) -> gst::Pipeline {
+     let p = launch(&format!(
+-        "videotestsrc is-live=true pattern=bar ! video/x-raw,format=v210,width=320,height=180,framerate=25/1 \
++        "videotestsrc is-live=true pattern=black ! video/x-raw,format=v210,width={},height={},framerate=25/1 \
+          ! mxlsink domain={} flow-id={}",
+-        DOMAIN, flow
++        width, height, DOMAIN, flow
+     ));
+     p.set_state(gst::State::Playing).unwrap();
+     p
+@@ -431,6 +435,12 @@ struct InputRig {
+ 
+ impl InputRig {
+     fn new(flow: &str, delay_ms: i64) -> Self {
++        Self::with_sink(flow, delay_ms, false)
++    }
++
++    /// With `sync`, the sink takes each frame at its time, as a real output
++    /// does, so the block has to hold `delay_ms` of media itself.
++    fn with_sink(flow: &str, delay_ms: i64, sync: bool) -> Self {
+         // MXL_TEST_LOG=strom=debug shows the block's watchdog at work.
+         if let Ok(filter) = std::env::var("MXL_TEST_LOG") {
+             let _ = tracing_subscriber::fmt()
+@@ -448,10 +458,7 @@ impl InputRig {
+         let by_id = common::block::install(&pipeline, &built);
+         // Not async, as Strom's outputs (#1150): the readers start once the
+         // flow plays, so a sink waiting for a preroll would hold it in PAUSED.
+-        let sink = gst_app::AppSink::builder()
+-            .sync(false)
+-            .async_(false)
+-            .build();
++        let sink = gst_app::AppSink::builder().sync(sync).async_(false).build();
+         pipeline.add(&sink).unwrap();
+         by_id.get("in:video_src").unwrap().link(&sink).unwrap();
+ 
+@@ -522,6 +529,39 @@ fn mxl_input_reads_a_flow_on_the_flows_clock() {
+     );
+ }
+ 
++/// The delay is held in the block: 500 ms of 1080p v210 is about 70 MB. With
++/// room for less, the block threw the oldest frames away while they waited for
++/// their time.
++#[test]
++fn mxl_input_holds_its_delay_of_1080p_without_losing_frames() {
++    if !mxl_available(&[]) {
++        return;
++    }
++    let flow = flow_id();
++    let writer = video_writer_sized(&flow, 1920, 1080);
++    std::thread::sleep(Duration::from_millis(300));
++    let rig = InputRig::with_sink(&flow, 500, true);
++    let got = pull(&rig.sink, 75, Duration::from_secs(15));
++    writer.set_state(gst::State::Null).unwrap();
++
++    assert_eq!(got.len(), 75, "the block delivered {} frames", got.len());
++    let pts: Vec<u64> = got
++        .iter()
++        .map(|s| s.buffer().unwrap().pts().unwrap().mseconds())
++        .collect();
++    // The first second is the reader finding its place.
++    let gaps: Vec<u64> = pts[25..]
++        .windows(2)
++        .map(|w| w[1] - w[0])
++        .filter(|gap| !(39..=41).contains(gap))
++        .collect();
++    assert!(
++        gaps.is_empty(),
++        "frames are missing: steps other than 40 ms between frames: {:?}",
++        gaps
++    );
++}
++
+ /// The block's watchdog guard: with a plain `mxlsrc`, frames never come back
+ /// after the writer is replaced.
+ #[test]
+-- 
+2.43.0
+

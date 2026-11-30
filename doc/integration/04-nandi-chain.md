@@ -1,13 +1,15 @@
 # OpenLive / Strom integration: Nandi at both ends of the mixer (work step 5)
 
-Done on 2026-11-27, before step 4. Step 5 of the plan in
+Done on 2026-11-27, before step 4 (the lip-sync findings below are of 2026-11-30). Step 5 of the plan in
 [project-status.md](../../project-status.md#after-step-5-openlive-and-strom-integration-one-host): real Nandi channels feed the mixer and
 encode its programme. (This is step 5 of the OpenLive / Strom work, not Step 5 of the MXL plan.) Strom as in
 [02-strom-blocks.md](02-strom-blocks.md), OpenLive as in [03-openlive-backend.md](03-openlive-backend.md); the Nandi images are
-`utpl/transcoder-test:mxl`, with no engine change.
+`utpl/transcoder-test:mxl`, as built before the engine change described under [lip-sync](#lip-sync).
 
-**Result:** the chain works on one host with no change to the engine, Strom or OpenLive. At 720p25 all checks pass in most runs. Repeated
-pictures come out of the mixer now and then ([below](#repeated-pictures-from-the-mixer)), mostly at 1080p25.
+**Result:** the chain works on one host with no change to the engine, OpenLive or (when first run) Strom. Pictures and sound arrive on every
+output, but it is not yet good enough: sound is behind the picture by 36 to 103 ms, over the limit in a third of the starts
+([below](#lip-sync)), and the mixer repeats pictures, mostly at 1080p25 and under load ([below](#repeated-pictures-from-the-mixer)). Two faults in the Strom MXL
+blocks, found while looking for the cause, are fixed ([02](02-strom-blocks.md)).
 
 ```
 source -> Nandi camera A (mxlTap) -> MXL -+
@@ -17,8 +19,9 @@ source -> Nandi camera B (mxlTap) -> MXL -+
 
 ## The check
 
-[tests/manual/mxl/openlive-chain.sh](../../tests/manual/mxl/openlive-chain.sh) `[run|sync|flows]`, media checks in
-[chain_check.py](../../tests/manual/mxl/chain_check.py). The OpenLive stack is shared with `openlive-flow.sh`
+[tests/manual/mxl/openlive-chain.sh](../../tests/manual/mxl/openlive-chain.sh) `[run|sync|flows|cues]`, media checks in
+[chain_check.py](../../tests/manual/mxl/chain_check.py) and [mxl_writes.py](../../tests/manual/mxl/mxl_writes.py) (which slots each
+writer fills, and how late). `flows` and `cues` repeat one part for longer. The OpenLive stack is shared with `openlive-flow.sh`
 ([openlive-lib.sh](../../tests/manual/mxl/openlive-lib.sh)).
 
 | Part | What it is |
@@ -41,13 +44,10 @@ reactivates the production under the running programme channel.
 | Production deactivated and activated again | programme channel stays up, reattaches, all outputs pass again |
 | Ad markers made in the programme channel | `CUE-OUT` and `CUE-IN` in both HLS renditions, both `splice_insert` sections on PID 500 of SRT (one failed run, [below](#open)) |
 | A source naming a SCTE-35 data flow | refused by OpenLive (400) |
-| Lip-sync, camera source to SRT output | picture 43 to 59 ms ahead of sound, four runs, steady within each run |
+| Lip-sync, camera source to SRT output | picture 36 to 103 ms ahead of sound, 15 runs; **over the 80 ms limit in 5**, cause not traced; a separate fault of the MXL input (0.8 s) is fixed ([below](#lip-sync)) |
 | The same source through one Nandi engine, no mixer | picture 40 to 64 ms ahead of sound, four runs |
 | Mixer input delay of 200 ms | sound and picture pass on all outputs (first 20 s only) |
-| 1080p25 | all else passes; repeated pictures, below |
-
-So the mixer path adds no lip-sync error that this method can see. The offset of about 50 ms is the engine's own (as in
-`tests/tests/mxl/input/02`) and is close to the 60 ms that EBU R37 allows for late sound.
+| 1080p25 | picture, sound, ad markers and restarts pass; repeated pictures, below (lip-sync not measured) |
 
 Load, one sample per run while the outputs were being read, with the GPU compositor (CPU in cores):
 
@@ -59,18 +59,48 @@ Load, one sample per run while the outputs were being read, with the GPU composi
 
 The host also ran the desktop and another Nandi container during these runs.
 
+## Lip-sync
+
+There are two different things here.
+
+**1. A fault in Nandi's MXL input, found and fixed on 2026-11-27 and 2026-11-30.** In some starts the sound of an MXL input ran about 0.8 s
+ahead of the picture, for as long as the channel ran. Found in a lab setup with no Strom: one channel taps a source that flashes and beeps
+every four seconds, and a second channel reads the two flows through an MXL input and is started ten times. The installed engine read +818
+ms in 1 start of 10 (the others 20 to 48 ms of sound behind the picture).
+
+- **Cause:** the input moves both flows onto the channel's time with one shift, set as the pad offset of each flow's queue. It was set from
+  the reader's thread while the queue's own thread delivered the segment event that carries the offset, so for the sound the offset was
+  sometimes lost.
+- **Fix** (`input/single.cpp`): the offset is set in a buffer probe on the queue's output pad, on the thread that delivers the buffers.
+  Test `tests/tests/mxl/input/15-start-sync` (a start is read ten times; it fails when flash and beep are more than 200 ms apart). **The
+  test has not been run yet.**
+- **Verified in a scratch build of the engine**, not in the images (they and the running Nandi UI still have the fault): 30 starts, all good
+  (sound 38 to 75 ms behind the picture, median 57); then 10 starts of each engine alternating against one camera: installed median 38 ms
+  (28 to 64), fixed median 35 ms (25 to 55), so the fix adds no delay.
+- Not seen in the 15 chain runs below (all had sound behind the picture), so it is not what made them differ.
+
+**2. The spread in the chain, not traced.** Each run reads one value from end to end, and the next start reads another: 36 to 103 ms of
+sound behind picture over 15 runs at 720p25. Five runs each, alternating, on the Strom image before and after the
+[two block fixes](02-strom-blocks.md) overlap (before: 36, 63, 66, 90, 103; after: 57, 74, 79, 81, 89), so they are not the cause. Four
+first runs read 43 to 59 ms and were taken as the whole spread; that was wrong. EBU R37 allows 60 ms of late sound.
+
+Strom's MXL Output puts each picture in the nearest grain (up to 20 ms either way) while sound keeps its sample position. That was
+suggested as the cause and checked: it is not. In the no-Strom lab the late sound was still 25 to 75 ms, some readings over the R37 limit,
+so a part of it is in the Nandi engine and the MXL path, and not fixed. How much each stage adds has not been separated.
+
 ## Repeated pictures from the mixer
 
 Reading camera A's flow and the mixer's output flow side by side, camera A's flow had no repeated or skipped picture in any reading; the
-mixer's flow did. So they arise in Strom (its MXL input, compositor or MXL output; not narrowed further). They come as a repeated picture
-followed by a skipped one, twice or three times about half a second apart.
+mixer's flow did, a repeated picture followed by a skipped one. So they arise in Strom's mixing path. Reading the slots themselves
+(`mxl_writes.py`) showed every slot of the mixer's flow written once, so the repeat is in the picture content, not in the writing.
 
-| Size | Seen |
-|---|---|
-| 1080p25 | in both full runs (3 repeated and 3 skipped in one 8 s or 20 s reading each); in one of two 2-minute readings (2 and 2 in 3,000 pictures) |
-| 720p25 | none in one 2-minute reading; one run had a single repeated picture in both HLS renditions (stage not read, no skip) |
+- **Mixer alone, 1080p25:** short bursts in early readings; a 10-minute reading (15,000 pictures) and a 3-minute one were clean.
+- **Under extra load** (three MXL Input → MXL Output flows added to the same Strom), 90-second readings of 2,250 pictures: before the
+  block fixes 60, 56, 12, 420 and 0 repeated; after them 394, 0, 0, 0 and 0. One 2-minute reading after the fixes with delays of 200, 500
+  and 1000 ms had 957 of 3,000, written up to 2.7 s late. The machine was far from full (28 cores, load about 11, GPU under 10 %).
+- **720p25:** none in one 2-minute reading; one run had a single repeated picture in both HLS renditions.
 
-Sound was unbroken throughout. Cause not found.
+The two block faults fixed on 2026-11-27 are not the cause: the stutter happens with and without the fixes. Cause not found.
 
 ## Ad markers (SCTE-35)
 
@@ -87,13 +117,16 @@ through the API alone stops after five minutes. The test stack sets 3600; a depl
 
 ## Open
 
-- Repeated pictures from the mixer: cause not found.
+- Repeated pictures from the mixer, more under load: cause not found.
+- Lip-sync: 36 to 103 ms of late sound in the chain, cause not traced. The engine fix is built in a scratch build only; test 15 not run; images and the Nandi UI not rebuilt.
+- The HLS renditions' media sequence numbers drift apart (3 apart after 12 minutes). Not looked into.
 - The ad-marker check failed once in eight full runs: the return cue gave no `CUE-IN` and one section on SRT. The log was not kept. The
-  test now waits for a locked event database and reports a failed insert; whether that was the cause is not known.
+  test now waits for a locked event database and reports a failed insert. Then 25 rounds: 24 passed; the one that failed was the test's
+  timing. The first failure was not reproduced, and its cause is not known.
 - DASH is checked by joining the engine's segments and by comparing their numbers with the manifest's clock. `ffmpeg`'s DASH demuxer,
   reading the live manifest from disk, ran far past the requested 20 s (164 MB); whether the demuxer or the manifest is at fault is not
   known. No DASH player has been tried.
 - Not checked: switching (CUT, AUTO), runs longer than a few minutes, 29.97 and 50 pictures per second, more than two cameras, the CPU
   compositor with Nandi cameras, and the encoder worker as the programme encoder.
 - Strom logs `Using software fallback encoder: x264enc` at activation, with `--gpus all`. Not looked into.
-- Next: step 4 (OpenLive Studio), then step 6 (deployment).
+- Next: step 6 (deployment). Step 4 (Studio) is done: [05](05-studio.md).

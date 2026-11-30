@@ -4,15 +4,19 @@
 # a Nandi programme channel (MXL input) -> HLS (two renditions), DASH and SRT. Needs Docker, python3, curl, couchdb:3,
 # the Nandi test image, the Strom MXL image, an OpenLive image (docker/openlive-mxl/build.sh) and the test licence.
 #
-#   tests/manual/mxl/openlive-chain.sh [run|sync|flows]
+#   tests/manual/mxl/openlive-chain.sh [run|sync|flows|cues]
 #       env: SIZE (1280x720), CAM_DELAY_MS (the delay of Strom's MXL inputs, 500), STROM_GPU=1,
 #            KEEP=1 keeps the captures and logs, and the images as for openlive-flow.sh
 #
 # run: every output carries camera A's picture, picture for picture, and both cameras' sound; ad markers made in the
 # programme channel reach HLS and SRT; camera A's channel is killed and restarted; the production is deactivated and
 # activated again under the running programme channel.
-# sync: camera A flashes and beeps once a second and camera B is silent; picture against sound on the SRT output.
-# flows: no encode checks; camera A's flow and the mixer's flow are read for SECONDS_TO_READ (120) seconds and their pictures counted.
+# sync: camera A flashes and beeps once a second and camera B is silent; picture against sound in camera A's flows, in
+# the mixer's flows and on the SRT output.
+# flows: no encode checks; for SECONDS_TO_READ (120) seconds the pictures are counted, side by side, of camera A's flow, the
+# mixer's flow, and camera A passed through Strom without the mixer (MXL Input -> MXL Output), once per delay in
+# PASS_DELAYS ("500 480"). The pictures are counted as they are read, so the reading can be long.
+# cues: only the ad markers, ROUNDS (25) times over in one programme channel.
 
 MODE="${1:-run}"
 NANDI="${NANDI_IMAGE:-utpl/transcoder-test:mxl}"
@@ -64,7 +68,7 @@ done
 [ -f "$LICENCE" ] || { echo "skip: $LICENCE not found"; exit 4; }
 docker network create "$NET" > /dev/null || exit 1
 docker volume create --driver local --opt type=tmpfs --opt device=tmpfs --opt o=size=768m,mode=0777 "$VOL" > /dev/null || exit 1
-cp "$HERE/chain_check.py" "$ROOT/tests/framework/schema/db.sql" "$OUT/"
+cp "$HERE/chain_check.py" "$HERE/mxl_writes.py" "$ROOT/tests/framework/schema/db.sql" "$OUT/"
 
 # --- the Nandi camera channels --------------------------------------------------------------------------------------
 # One container per camera: a live H.264/AAC source over UDP into a channel whose input is tapped into MXL. A channel
@@ -246,21 +250,111 @@ for i in $(seq 1 60); do [ -n "$(playlist _720p)" ] && in_pgm 'test -s /runtime/
 sleep 12
 in_pgm 'pgrep -x transcoder > /dev/null' || { fail "the programme channel is not running"; in_pgm 'tail -20 /runtime/engine.log'; exit 1; }
 
-if [ "$MODE" = flows ]; then
-    stats
-    seconds=${SECONDS_TO_READ:-120}
-    capture_flow long-camera "$seconds" $CAM_A &
-    p1=$!
-    capture_flow long-mixer "$seconds" $PGM &
-    wait $p1 $!
-    judge "camera A's channel," flow long-camera.rgb
-    judge "the mixer," flow long-mixer.rgb
+# A Strom flow of its own, beside the one OpenLive made: camera A through MXL Input straight to MXL Output.
+passthrough() {  # passthrough <delay ms> <video flow to write>
+    local id out
+    id=$(cat /proc/sys/kernel/random/uuid)
+    out=$(docker exec "couch-$$" curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' http://strom:8080/api/flows -d "{
+        \"id\":\"$id\",\"name\":\"pass-$1\",\"elements\":[],\"blocks\":[
+          {\"id\":\"in\",\"block_definition_id\":\"builtin.mxl_input\",\"position\":{\"x\":0,\"y\":0},
+           \"properties\":{\"mode\":\"video\",\"video_flow_id\":\"$CAM_A\",\"delay_ms\":$1}},
+          {\"id\":\"out\",\"block_definition_id\":\"builtin.mxl_output\",\"position\":{\"x\":0,\"y\":0},
+           \"properties\":{\"mode\":\"video\",\"video_flow_id\":\"$2\"}}],
+        \"links\":[{\"from\":\"in:video_out\",\"to\":\"out:video_in\"}]}")
+    [ "${out:0:1}" = 2 ] || { fail "passthrough flow: HTTP $out"; return 1; }
+    out=$(docker exec "couch-$$" curl -s -o /dev/null -w '%{http_code}' -X POST "http://strom:8080/api/flows/$id/start")
+    [ "${out:0:1}" = 2 ] || fail "passthrough flow start: HTTP $out"
+}
+count_flow() {  # count_flow <what> <seconds> <video flow>: judged as it is read
+    local result
+    result=$(in_pgm "set -o pipefail; timeout $(($2 + 60)) gst-launch-1.0 -q mxlsrc domain=/run/mxl video-flow-id=$3 num-buffers=$(($2 * 25)) \
+        ! videoconvert ! videoscale ! video/x-raw,format=RGB,width=320,height=180 ! fdsink fd=3 3>&1 1>&2 \
+        | python3 -I /work/chain_check.py flow -" 2>&1) && ok "$1: $result" || { fail "$1: $result"; return 1; }
+}
+event() {  # event <seconds from now> <type> <details>
+    # the engine reads the same database, so the insert waits for a lock instead of failing on it
+    in_pgm "sqlite3 -cmd '.timeout 5000' /runtime/events.sqlite \"INSERT INTO events(type, time, details, creation_time, read_time) VALUES('$2', '\$(date -u '+%Y-%m-%d %H:%M:%S.%N' -d '+$1 seconds')Z', '$3', '\$(date -u '+%Y-%m-%d %H:%M:%S.%N' -d '-30 seconds')Z', NULL);\"" || fail "event $2 could not be put into the programme channel's database"
+}
+# A splice out and back, scheduled in the programme channel: sets out_marks and in_marks (HLS playlists that showed
+# CUE-OUT, CUE-IN) and sections (splice_insert sections of this event on the SRT output).
+cue_round() {  # cue_round <splice event id>
+    local cap
+    in_pgm "timeout 60 tsp -I srt --caller 127.0.0.1:9093 -P until --seconds 24 -O file /runtime/cues.ts" > "$OUT/cues.log" 2>&1 &
+    cap=$!
+    event 8 scte35_spliceinsert "{\\\"scte35_spliceinsert\\\":{\\\"splice_event_id\\\":$1,\\\"duration\\\":8000,\\\"auto_return\\\":false}}"
+    event 16 scte35_returntonetwork "{\\\"scte35_returntonetwork\\\":{\\\"splice_event_id\\\":$1}}"
+    # The playlists roll, so they are looked at while the break is in them. One rendition can place its marker a few
+    # seconds after the other, so each is waited for.
+    marked() { in_pgm "grep -l -E '$1' /runtime/hls/*.m3u8 | wc -l"; }
+    sleep 8
+    out_marks=$(wait_for 10 2 marked CUE-OUT)
+    in_marks=$(wait_for 12 2 marked CUE-IN)
+    wait $cap
+    sections=$(in_pgm "tstables /runtime/cues.ts --pid 500 --tid 0xFC 2> /dev/null | grep -c 'Splice event id: .*($1)'")
+}
+
+if [ "$MODE" = cues ]; then
+    rounds=${ROUNDS:-25}
+    failed=0
+    for i in $(seq 1 "$rounds"); do
+        id=$((700 + i))
+        cue_round $id
+        if [ "$out_marks" = 2 ] && [ "$in_marks" = 2 ] && [ "${sections:-0}" -ge 2 ]; then
+            echo "ok:   round $i"
+        else
+            failed=$((failed + 1))
+            fail "round $i (event $id): CUE-OUT in $out_marks, CUE-IN in $in_marks of 2 playlists, $sections sections on SRT"
+            in_pgm "grep -E 'splice_event_id=$id |Event id: .*eventId: $id,|MISSED|database|locked' /runtime/engine.log | tail -12 | cut -c1-400; sqlite3 /runtime/events.sqlite 'SELECT id, type, time, read_time FROM events ORDER BY id DESC LIMIT 3'" | sed 's/^/   /'
+        fi
+        # until the playlists have rolled past this break
+        sleep 14
+    done
+    [ "$failed" = 0 ] && ok "ad markers: $rounds of $rounds rounds complete" || fail "ad markers: $failed of $rounds rounds failed"
     exit $RC
 fi
 
+if [ "$MODE" = flows ]; then
+    seconds=${SECONDS_TO_READ:-120}
+    delays=${PASS_DELAYS-500 480}
+    n=2
+    for d in $delays; do passthrough "$d" "11111111-0000-4000-8000-0000000000f$n"; n=$((n + 1)); done
+    sleep 5
+    stats
+    readers=()
+    count_flow "camera A's channel" "$seconds" $CAM_A & readers+=($!)
+    count_flow "the mixer" "$seconds" $PGM & readers+=($!)
+    n=2
+    for d in $delays; do
+        count_flow "no mixer, input delay $d ms" "$seconds" "11111111-0000-4000-8000-0000000000f$n" & readers+=($!)
+        n=$((n + 1))
+    done
+    # and what each writer does slot by slot, which a reader that has fallen into a hole cannot show
+    writes="camera=$CAM_A mixer=$PGM"
+    n=2
+    for d in $delays; do writes+=" no-mixer-$d=11111111-0000-4000-8000-0000000000f$n"; n=$((n + 1)); done
+    in_pgm "timeout $((seconds + 30)) python3 -I /work/mxl_writes.py $seconds /run/mxl $writes" > "$OUT/writes.txt" 2>&1 || RC=1
+    sed 's/^/note: writes: /' "$OUT/writes.txt"
+    for r in "${readers[@]}"; do wait "$r" || RC=1; done
+    exit $RC
+fi
+
+# Sound against picture as a pair of flows holds them: both read in one pipeline, so on one clock.
+flow_sync() {  # flow_sync <name> <seconds> <video flow> <audio flow>
+    in_pgm "timeout $2 gst-launch-1.0 -m mxlsrc domain=/run/mxl video-flow-id=$3 ! videoconvert ! videoscale \
+        ! video/x-raw,width=160,height=90 ! videoanalyse message=true ! fakesink sync=false \
+        mxlsrc domain=/run/mxl audio-flow-id=$4 ! audioconvert ! level interval=1000000 post-messages=true ! fakesink sync=false \
+        > /runtime/$1.log 2>&1" || true
+}
 if [ "$MODE" = sync ]; then
     stats
+    flow_sync camera 22 $CAM_A $AUD_A &
+    p1=$!
+    flow_sync mixer 22 $PGM $PGM_AUD &
+    p2=$!
     capture sync 20 "$SRT_URL"
+    wait $p1 $p2
+    judge "camera A's flows" flowsync camera.log
+    judge "the mixer's flows" flowsync mixer.log
     judge "two engines and the mixer, SRT output" lipsync sync.ts
     exit $RC
 fi
@@ -272,23 +366,9 @@ variants=$(in_pgm "grep -c EXT-X-STREAM-INF '$master'")
 [ "$variants" = 2 ] && ok "HLS multivariant playlist with 2 renditions" || fail "HLS multivariant playlist: '$variants' renditions"
 
 # --- ad markers made in the programme channel -----------------------------------------------------------------------
-event() {  # event <seconds from now> <type> <details>
-    # the engine reads the same database, so the insert waits for a lock instead of failing on it
-    in_pgm "sqlite3 -cmd '.timeout 5000' /runtime/events.sqlite \"INSERT INTO events(type, time, details, creation_time, read_time) VALUES('$2', '\$(date -u '+%Y-%m-%d %H:%M:%S.%N' -d '+$1 seconds')Z', '$3', '\$(date -u '+%Y-%m-%d %H:%M:%S.%N' -d '-30 seconds')Z', NULL);\"" || fail "event $2 could not be put into the programme channel's database"
-}
-in_pgm "timeout 60 tsp -I srt --caller 127.0.0.1:9093 -P until --seconds 24 -O file /runtime/cues.ts" > "$OUT/cues.log" 2>&1 &
-cap=$!
-event 8 scte35_spliceinsert '{\"scte35_spliceinsert\":{\"splice_event_id\":700,\"duration\":8000,\"auto_return\":false}}'
-event 16 scte35_returntonetwork '{\"scte35_returntonetwork\":{\"splice_event_id\":700}}'
-# the playlists roll, so they are looked at while the break is in them
-sleep 13
-out_marks=$(in_pgm "grep -l -E 'CUE-OUT' /runtime/hls/*.m3u8 | wc -l")
-sleep 8
-in_marks=$(in_pgm "grep -l -E 'CUE-IN' /runtime/hls/*.m3u8 | wc -l")
-wait $cap
+cue_round 700
 [ "$out_marks" = 2 ] && [ "$in_marks" = 2 ] && ok "ad markers: CUE-OUT and CUE-IN in both HLS renditions" \
     || fail "ad markers: CUE-OUT in $out_marks and CUE-IN in $in_marks of 2 HLS playlists"
-sections=$(in_pgm "tstables /runtime/cues.ts --pid 500 --tid 0xFC 2> /dev/null | grep -c 'Command type: 0x05'")
 [ "${sections:-0}" -ge 2 ] && ok "ad markers: $sections splice_insert sections on PID 500 of the SRT output" \
     || fail "ad markers: ${sections:-0} splice_insert sections on the SRT output"
 
