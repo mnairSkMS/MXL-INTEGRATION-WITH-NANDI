@@ -45,6 +45,18 @@ Ctrl-C stops the stack and removes its containers, volume and network. HLS and D
   AAC 48 kHz stereo (a first decode error on joining mid-stream, `non-existing PPS`, as with any SRT join before a keyframe).
 - A frame from HLS showed camera A's test pattern with its clock running.
 
+## Rehearsal of 30 minutes (2026-12-01, cold start, GPU compositor, 720p25, installed images)
+
+From a cold start with `PRECREATE=1`: the production activated, audio-follows-video was switched on for both inputs, and one controller
+connection sent a CUT or a one-second fade every 20 s for 30 minutes (89 switches: 89 executed, none rejected). A probe once a minute: the
+HLS media sequence of both renditions rose by 30 to 32 every minute (2 s segments), DASH answered 200 every time, and no container stopped.
+Memory after 30 minutes: Strom 324 to 380 MiB (most of it in the first 7 minutes), the programme channel 268 to 322 MiB, the two camera
+channels flat at about 165 MiB. CPU, in 20 s probes: Strom 115 to 175 %, the programme channel 100 to 280 %, each camera 45 to 75 %. Not
+measured: the pictures and sound during the run (black, repeated or skipped pictures), anything beyond 30 minutes (no soak), Studio's own
+screen. A join of the SRT output shows decode errors (`non-existing PPS`) until the next keyframe, up to 2 s, as any SRT join does; in 21
+`ffprobe` joins after the run, one did not find the video stream in its probe time (the other 20 did), so a player may show nothing for
+a moment after connecting.
+
 ## Switching, measured with the same stack ([04](04-nandi-chain.md#cut-and-auto-over-mxl-2026-12-01))
 
 Through the controller (the calls Studio's buttons make): CUT, one-second fade and `SET_PVW` with `TAKE`, camera A to B and back. At
