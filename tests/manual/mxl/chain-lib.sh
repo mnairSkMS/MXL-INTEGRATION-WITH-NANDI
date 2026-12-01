@@ -1,0 +1,95 @@
+# The Nandi side of the chain, shared by openlive-chain.sh and demo-stack.sh: two camera channels (a live H.264/AAC source over
+# UDP into a channel whose input is tapped into MXL) and the programme channel (MXL input -> HLS in two renditions, DASH and SRT).
+# Source it after setting NANDI, ENGINE_MOUNT, ENGINE_BIN, ENGINE_LIBS, OUT (a world-writable directory), VOL, LICENCE, SIZE,
+# CAM_A, CAM_B, AUD_A, AUD_B, PGM, PGM_AUD, CONTAINERS and the functions fail, ok and note. The caller starts the cameras.
+
+LOGGER='"application": { "logger": { "transcoder": { "level": "log", "console": { "enable": true, "colors": false, "stderr": false } } } }'
+camera_config() {  # camera_config <name> <video flow> <audio flow>
+    cat > "$OUT/$1.json" <<JSON
+{ "version": "1.4.2", $LOGGER,
+  "transcoder": {
+    "inputs": [ { "transport": { "uri": "udp://127.0.0.1:2222" },
+      "mxlTap": { "domain": "/run/mxl", "video": { "flowId": "$2" }, "audio": { "flowId": "$3", "channels": 2 } } } ],
+    "outputs": [ { "transports": [ { "uri": "udp://127.0.0.1:4444" } ], "container": "mpegts", "streams": [
+      { "type": "audio", "codec": "aac", "audio": { "rate": 48000, "channels": 2 }, "aac": { "encoder": "fdkaacenc", "properties": { "bitrate": "128000" }, "caps": {} } },
+      { "type": "video", "codec": "h264", "video": { "width": 320, "height": 180 }, "h264": { "encoder": "x264enc", "properties": { "key-int-max": "50", "tune": "zerolatency", "speed-preset": "ultrafast", "bitrate": "300" }, "caps": {} } } ] } ] } }
+JSON
+}
+
+# chain_sources <default|sync|demo>: the cameras' pictures and sound, as ffmpeg lavfi sources
+chain_sources() {
+    W=${SIZE%x*}; H=${SIZE#*x}
+    case "$1" in
+    sync)
+        VIDEO_A="color=c=black:s=$SIZE:r=25,geq=lum='if(lt(mod(T,4),0.08),235,16)':cb=128:cr=128"
+        AUDIO_A="aevalsrc='if(lt(mod(t,4),0.04),0.5*sin(2*PI*1000*t),0)':s=48000:c=stereo"
+        AUDIO_B="anullsrc=r=48000:cl=stereo"
+        VIDEO_B="color=c=blue:s=$SIZE:r=25" ;;
+    demo)
+        # something to look at: a test pattern with a running clock for camera A, colour bars with its own clock for B,
+        # each with its own tone (A left, B right)
+        VIDEO_A="testsrc2=s=$SIZE:r=25"
+        AUDIO_A="aevalsrc='0.25*sin(2*PI*440*t)|0':s=48000:c=stereo"
+        VIDEO_B="smptehdbars=s=$SIZE:r=25"
+        AUDIO_B="aevalsrc='0|0.5*sin(2*PI*1000*t)':s=48000:c=stereo" ;;
+    *)
+        # red, with a white box that moves 16 pixels (of 1280) every picture, so a repeated or lost picture shows
+        VIDEO_A="color=c=red:s=$SIZE:r=25[bg];color=c=white:s=$((64 * W / 1280))x$((64 * H / 720)):r=25[box];[bg][box]overlay=x='mod(n,76)*$((16 * W / 1280))':y=H-$((120 * H / 720))"
+        AUDIO_A="aevalsrc='0.25*sin(2*PI*440*t)|0':s=48000:c=stereo"
+        AUDIO_B="aevalsrc='0|0.5*sin(2*PI*1000*t)':s=48000:c=stereo"
+        VIDEO_B="color=c=blue:s=$SIZE:r=25" ;;
+    esac
+}
+camera() {  # camera <a|b>
+    local video audio name="cam-$1-$$"
+    if [ "$1" = a ]; then video=$VIDEO_A audio=$AUDIO_A; else video=$VIDEO_B audio=$AUDIO_B; fi
+    docker run -d --name "$name" --user 1000:1000 --memory=1g --memory-swap=1g -v "$VOL:/run/mxl" -v "$OUT:/work:ro" \
+        -v "$LICENCE:/lic/offline.lic:ro" "${ENGINE_MOUNT[@]}" -e ENGINE_BIN="$ENGINE_BIN" -e VIDEO="$video" -e AUDIO="$audio" \
+        -e CFG="/work/cam-$1.json" --entrypoint bash "$NANDI" -c '
+        ffmpeg -nostdin -v error -re -f lavfi -i "$VIDEO" -re -f lavfi -i "$AUDIO" -c:v libx264 -preset veryfast -tune zerolatency \
+            -g 25 -b:v 3M -pix_fmt yuv420p -c:a aac -b:a 256k -f mpegts "udp://127.0.0.1:2222?pkt_size=1316" &
+        mkdir -p /tmp/db && : > /tmp/db/e.sqlite
+        [ -d /engine ] && export LD_LIBRARY_PATH='"$ENGINE_LIBS"'
+        exec $ENGINE_BIN -c "$CFG" -l /lic/offline.lic -b /tmp/db/e.sqlite' > /dev/null || exit 1
+    CONTAINERS+=("$name")
+}
+
+# programme_config: $OUT/programme.json (SRT_BIND, 127.0.0.1 by default, is the address of the SRT listener)
+programme_config() {
+x264() {  # x264 <width> <height> <kbit/s>
+    echo "{ \"type\": \"video\", \"codec\": \"h264\", \"video\": { \"width\": $1, \"height\": $2, \"rate\": 25, \"format\": \"I420\" }, \"h264\": { \"encoder\": \"x264enc\", \"properties\": { \"key-int-max\": \"50\", \"tune\": \"zerolatency\", \"speed-preset\": \"veryfast\", \"bitrate\": \"$3\" }, \"caps\": { \"profile\": \"main\" } } }"
+}
+AAC='{ "type": "audio", "codec": "aac", "audio": { "rate": 48000, "channels": 2 }, "aac": { "encoder": "fdkaacenc", "properties": { "bitrate": "192000" }, "caps": {} } }'
+SCTE='"scte": { "pid": 500, "mode": "passthrough" }'
+link() { echo "{ \"type\": \"link\", \"link\": { \"type\": \"output\", \"output\": { \"name\": \"$1\", \"modifier\": \"$2\" } } }"; }
+cat > "$OUT/programme.json" <<JSON
+{ "version": "1.5.0", $LOGGER,
+  "transcoder": {
+    "inputs": [ { "transport": { "uri": "mxl:///run/mxl", "mxl": { "video": { "flowId": "$PGM" }, "audio": { "flowId": "$PGM_AUD" } } } } ],
+    "outputs": [
+      { "name": "hls-hi", "type": "single", "container": "mpegts", $SCTE, "streams": [ $(x264 1280 720 3000), $AAC ] },
+      { "name": "hls-lo", "type": "single", "container": "mpegts", $SCTE, "streams": [ $(x264 640 360 800), $AAC ] },
+      { "name": "hls", "type": "group", "transports": [ { "uri": "hls+file:/runtime/hls",
+          "hls": { "numSegments": 6, "segmentLength": 2, "singleDirectory": true, "vodMode": false, "adMarkers": [ "enhanced" ] } } ],
+        "streams": [ $(link hls-hi _720p), $(link hls-lo _360p) ] },
+      { "name": "dash-lo", "type": "single", "container": "fmp4", "streams": [ $(x264 640 360 800), $AAC ] },
+      { "name": "dash", "type": "group", "transports": [ { "uri": "dash+file:/runtime/dash", "dash": { "segmentDuration": 2000, "numSegments": 10, "baseFileName": "live" } } ],
+        "streams": [ $(link dash-lo _360p) ] },
+      { "name": "srt", "type": "single", "container": "mpegts", $SCTE, "streams": [ $(x264 1280 720 4000), $AAC ],
+        "transports": [ { "uri": "srt://${SRT_BIND:-127.0.0.1}:9093?mode=listener", "srt": { "mode": "listener", "latency": 120 } } ] }
+    ] } }
+JSON
+}
+programme() {
+    docker run -d --name "programme-$$" "${PROGRAMME_ARGS[@]}" --user 1000:1000 --memory=2g --memory-swap=2g -v "$VOL:/run/mxl" -v "$OUT:/work:ro" \
+        -v "$OUT/pgm:/runtime" -v "$LICENCE:/lic/offline.lic:ro" "${ENGINE_MOUNT[@]}" -e ENGINE_BIN="$ENGINE_BIN" --entrypoint bash "$NANDI" -c '
+        mkdir -p /runtime/hls /runtime/dash && : > /runtime/events.sqlite
+        [ -d /engine ] && export LD_LIBRARY_PATH='"$ENGINE_LIBS"'
+        $ENGINE_BIN -c /work/programme.json -l /lic/offline.lic -b /runtime/events.sqlite > /runtime/engine.log 2>&1 &
+        engine=$!
+        sqlite3 /runtime/events.sqlite < /work/db.sql
+        wait $engine' > /dev/null || exit 1
+    CONTAINERS+=("programme-$$")
+}
+in_pgm() { docker exec "programme-$$" bash -c "$1"; }
+playlist() { in_pgm "ls /runtime/hls/*$1*.m3u8 2> /dev/null | head -1"; }

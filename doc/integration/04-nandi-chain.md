@@ -160,8 +160,12 @@ the GPU compositor, 3 of 3 runs were clean (2 on the installed engine, 1 on the 
 mixed pictures in the flow (the blend is eased; 14 to 16 survive H.264 in the SRT output), and every command was accepted and executed. With
 the CPU compositor, 2 of 3 runs were clean; the third had one black picture (40 ms) at each of its two cuts back to camera A, in the flow and
 in the SRT output (the cut to camera B was clean). Cause not known; three runs are too few to say how often. Strom used about 180 % CPU
-with the GPU compositor and 490 to 560 % without. **The sound does not follow the picture:** both cameras' tones stay at full level whichever
-camera is on air (OpenLive's audio mix settings were not touched). The test drives the controller directly, not the Studio's screen. Not
+with the GPU compositor and 490 to 560 % without. **Sound:** audio-follows-video is an operator's switch per input (`AFV_SET`); without it both cameras' tones stay at full level whichever
+camera is on air, and nothing changes at a cut. With it (`AFV=1`), the sound does switch, but late: 1.4 to 2.0 s after the picture at the
+default input delay of 500 ms (6 of 6 switches, cuts and fades alike), 0.5 to 1.1 s at 1000 ms; the ramp is 300 ms up and 50 ms down, so the
+ramp is not the reason, and the cause was not found. AFV also takes effect only at the first switch, not when it is turned on. With a
+delay of 100 ms camera A's sound was missing altogether and the rest broke up (the delay is too short for the flows, as for pictures).
+ The test drives the controller directly, not the Studio's screen. Not
 checked: 1080p, more than two cameras, FTB, graphics.
 
 ## Found: OpenLive switches off an unattended production

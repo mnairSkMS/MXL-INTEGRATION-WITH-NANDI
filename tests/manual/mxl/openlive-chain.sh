@@ -6,6 +6,8 @@
 #
 #   tests/manual/mxl/openlive-chain.sh [run|sync|flows|cues|switch]
 #       env: SIZE (1280x720), CAM_DELAY_MS (the delay of Strom's MXL inputs, 500), STROM_GPU=1,
+#            AFV=1 (switch only) sends AFV_SET for both inputs first, as an operator's screen does, and measures how late the
+#            sound follows the picture (it fails today: 0.5 to 2 s, register R40),
 #            ENGINE_BUILD=<dir> runs Nandi's engine from a scratch build (docker/build-engine-scratch.sh) instead of the
 #            Nandi image's, in all three Nandi containers,
 #            KEEP=1 keeps the captures and logs, and the images as for openlive-flow.sh
@@ -20,10 +22,12 @@
 # PASS_DELAYS ("500 480"). The pictures are counted as they are read, so the reading can be long.
 # cues: only the ad markers, ROUNDS (25) times over in one programme channel.
 # switch: what an operator's screen does: CUT, TRANSITION (fade, one second) and SET_PVW with TAKE, sent over the
-# controller's WebSocket while the programme's pictures (camera A red, camera B blue) and sound are captured.
+# controller's WebSocket while the programme's pictures (camera A red, camera B blue) and sound are captured; with AFV
+# (audio follows video, an operator's switch per input) the sound must be the camera on air.
 
 [ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (CLAUDE.md)
 MODE="${1:-run}"
+AFV="${AFV:-}"
 NANDI="${NANDI_IMAGE:-utpl/transcoder-test:mxl}"
 ENGINE_MOUNT=() ENGINE_BIN=/opt/utpl/bin/transcoder
 if [ -n "${ENGINE_BUILD:-}" ]; then
@@ -73,6 +77,7 @@ cleanup() {
 trap cleanup EXIT
 
 . "$HERE/openlive-lib.sh"
+. "$HERE/chain-lib.sh"
 
 for img in "$NANDI" "$STROM" "$OPENLIVE" "$COUCH"; do
     docker image inspect "$img" > /dev/null 2>&1 || { echo "skip: image $img not found"; exit 4; }
@@ -85,85 +90,14 @@ cp "$HERE/chain_check.py" "$HERE/mxl_writes.py" "$ROOT/tests/framework/schema/db
 # --- the Nandi camera channels --------------------------------------------------------------------------------------
 # One container per camera: a live H.264/AAC source over UDP into a channel whose input is tapped into MXL. A channel
 # needs an output for its input to run, so each has a very small one that nobody reads.
-LOGGER='"application": { "logger": { "transcoder": { "level": "log", "console": { "enable": true, "colors": false, "stderr": false } } } }'
-camera_config() {  # camera_config <name> <video flow> <audio flow>
-    cat > "$OUT/$1.json" <<JSON
-{ "version": "1.4.2", $LOGGER,
-  "transcoder": {
-    "inputs": [ { "transport": { "uri": "udp://127.0.0.1:2222" },
-      "mxlTap": { "domain": "/run/mxl", "video": { "flowId": "$2" }, "audio": { "flowId": "$3", "channels": 2 } } } ],
-    "outputs": [ { "transports": [ { "uri": "udp://127.0.0.1:4444" } ], "container": "mpegts", "streams": [
-      { "type": "audio", "codec": "aac", "audio": { "rate": 48000, "channels": 2 }, "aac": { "encoder": "fdkaacenc", "properties": { "bitrate": "128000" }, "caps": {} } },
-      { "type": "video", "codec": "h264", "video": { "width": 320, "height": 180 }, "h264": { "encoder": "x264enc", "properties": { "key-int-max": "50", "tune": "zerolatency", "speed-preset": "ultrafast", "bitrate": "300" }, "caps": {} } } ] } ] } }
-JSON
-}
-W=${SIZE%x*}; H=${SIZE#*x}
-if [ "$MODE" = sync ]; then
-    VIDEO_A="color=c=black:s=$SIZE:r=25,geq=lum='if(lt(mod(T,4),0.08),235,16)':cb=128:cr=128"
-    AUDIO_A="aevalsrc='if(lt(mod(t,4),0.04),0.5*sin(2*PI*1000*t),0)':s=48000:c=stereo"
-    AUDIO_B="anullsrc=r=48000:cl=stereo"
-else
-    # red, with a white box that moves 16 pixels (of 1280) every picture, so a repeated or lost picture shows
-    VIDEO_A="color=c=red:s=$SIZE:r=25[bg];color=c=white:s=$((64 * W / 1280))x$((64 * H / 720)):r=25[box];[bg][box]overlay=x='mod(n,76)*$((16 * W / 1280))':y=H-$((120 * H / 720))"
-    AUDIO_A="aevalsrc='0.25*sin(2*PI*440*t)|0':s=48000:c=stereo"
-    AUDIO_B="aevalsrc='0|0.5*sin(2*PI*1000*t)':s=48000:c=stereo"
-fi
-VIDEO_B="color=c=blue:s=$SIZE:r=25"
-camera() {  # camera <a|b>
-    local video audio name="cam-$1-$$"
-    if [ "$1" = a ]; then video=$VIDEO_A audio=$AUDIO_A; else video=$VIDEO_B audio=$AUDIO_B; fi
-    docker run -d --name "$name" --user 1000:1000 --memory=1g --memory-swap=1g -v "$VOL:/run/mxl" -v "$OUT:/work:ro" \
-        -v "$LICENCE:/lic/offline.lic:ro" "${ENGINE_MOUNT[@]}" -e ENGINE_BIN="$ENGINE_BIN" -e VIDEO="$video" -e AUDIO="$audio" \
-        -e CFG="/work/cam-$1.json" --entrypoint bash "$NANDI" -c '
-        ffmpeg -nostdin -v error -re -f lavfi -i "$VIDEO" -re -f lavfi -i "$AUDIO" -c:v libx264 -preset veryfast -tune zerolatency \
-            -g 25 -b:v 3M -pix_fmt yuv420p -c:a aac -b:a 256k -f mpegts "udp://127.0.0.1:2222?pkt_size=1316" &
-        mkdir -p /tmp/db && : > /tmp/db/e.sqlite
-        [ -d /engine ] && export LD_LIBRARY_PATH='"$ENGINE_LIBS"'
-        exec $ENGINE_BIN -c "$CFG" -l /lic/offline.lic -b /tmp/db/e.sqlite' > /dev/null || exit 1
-    CONTAINERS+=("$name")
-}
+chain_sources "$([ "$MODE" = sync ] && echo sync || echo default)"
 camera_config cam-a $CAM_A $AUD_A
 camera_config cam-b $CAM_B $AUD_B
 camera a
 camera b
 
 # --- the Nandi programme channel ------------------------------------------------------------------------------------
-x264() {  # x264 <width> <height> <kbit/s>
-    echo "{ \"type\": \"video\", \"codec\": \"h264\", \"video\": { \"width\": $1, \"height\": $2, \"rate\": 25, \"format\": \"I420\" }, \"h264\": { \"encoder\": \"x264enc\", \"properties\": { \"key-int-max\": \"50\", \"tune\": \"zerolatency\", \"speed-preset\": \"veryfast\", \"bitrate\": \"$3\" }, \"caps\": { \"profile\": \"main\" } } }"
-}
-AAC='{ "type": "audio", "codec": "aac", "audio": { "rate": 48000, "channels": 2 }, "aac": { "encoder": "fdkaacenc", "properties": { "bitrate": "192000" }, "caps": {} } }'
-SCTE='"scte": { "pid": 500, "mode": "passthrough" }'
-link() { echo "{ \"type\": \"link\", \"link\": { \"type\": \"output\", \"output\": { \"name\": \"$1\", \"modifier\": \"$2\" } } }"; }
-cat > "$OUT/programme.json" <<JSON
-{ "version": "1.5.0", $LOGGER,
-  "transcoder": {
-    "inputs": [ { "transport": { "uri": "mxl:///run/mxl", "mxl": { "video": { "flowId": "$PGM" }, "audio": { "flowId": "$PGM_AUD" } } } } ],
-    "outputs": [
-      { "name": "hls-hi", "type": "single", "container": "mpegts", $SCTE, "streams": [ $(x264 1280 720 3000), $AAC ] },
-      { "name": "hls-lo", "type": "single", "container": "mpegts", $SCTE, "streams": [ $(x264 640 360 800), $AAC ] },
-      { "name": "hls", "type": "group", "transports": [ { "uri": "hls+file:/runtime/hls",
-          "hls": { "numSegments": 6, "segmentLength": 2, "singleDirectory": true, "vodMode": false, "adMarkers": [ "enhanced" ] } } ],
-        "streams": [ $(link hls-hi _720p), $(link hls-lo _360p) ] },
-      { "name": "dash-lo", "type": "single", "container": "fmp4", "streams": [ $(x264 640 360 800), $AAC ] },
-      { "name": "dash", "type": "group", "transports": [ { "uri": "dash+file:/runtime/dash", "dash": { "segmentDuration": 2000, "numSegments": 10, "baseFileName": "live" } } ],
-        "streams": [ $(link dash-lo _360p) ] },
-      { "name": "srt", "type": "single", "container": "mpegts", $SCTE, "streams": [ $(x264 1280 720 4000), $AAC ],
-        "transports": [ { "uri": "srt://127.0.0.1:9093?mode=listener", "srt": { "mode": "listener", "latency": 120 } } ] }
-    ] } }
-JSON
-programme() {
-    docker run -d --name "programme-$$" --user 1000:1000 --memory=2g --memory-swap=2g -v "$VOL:/run/mxl" -v "$OUT:/work:ro" \
-        -v "$OUT/pgm:/runtime" -v "$LICENCE:/lic/offline.lic:ro" "${ENGINE_MOUNT[@]}" -e ENGINE_BIN="$ENGINE_BIN" --entrypoint bash "$NANDI" -c '
-        mkdir -p /runtime/hls /runtime/dash && : > /runtime/events.sqlite
-        [ -d /engine ] && export LD_LIBRARY_PATH='"$ENGINE_LIBS"'
-        $ENGINE_BIN -c /work/programme.json -l /lic/offline.lic -b /runtime/events.sqlite > /runtime/engine.log 2>&1 &
-        engine=$!
-        sqlite3 /runtime/events.sqlite < /work/db.sql
-        wait $engine' > /dev/null || exit 1
-    CONTAINERS+=("programme-$$")
-}
-in_pgm() { docker exec "programme-$$" bash -c "$1"; }
-playlist() { in_pgm "ls /runtime/hls/*$1*.m3u8 2> /dev/null | head -1"; }
+programme_config
 capture() {  # capture <name> <seconds> <input url>: copies a piece of an output into /runtime/<name>.ts
     in_pgm "timeout $(($2 + 25)) ffmpeg -nostdin -v error -y -i '$3' -t $2 -map 0:v:0 -map 0:a:0 -c copy /runtime/$1.ts" > "$OUT/$1.capture.log" 2>&1
 }
@@ -398,7 +332,8 @@ JS
 if [ "$MODE" = switch ]; then
     msg_cut()  { echo "[$1,{\"type\":\"CUT\",\"mixerInput\":\"$2\",\"cmdId\":\"c$1\"}]"; }
     msg_fade() { echo "[$1,{\"type\":\"TRANSITION\",\"mixerInput\":\"$2\",\"transitionType\":\"fade\",\"durationMs\":1000,\"cmdId\":\"t$1\"}]"; }
-    SEQ="[$(msg_cut 4000 video_in_1),$(msg_cut 9000 video_in_0),$(msg_fade 14000 video_in_1),$(msg_fade 19000 video_in_0),
+    afv() { echo "[$1,{\"type\":\"AFV_SET\",\"mixerInput\":\"$2\",\"enabled\":true,\"cmdId\":\"a$1\"}]"; }
+    SEQ="[${AFV:+$(afv 300 video_in_0),$(afv 500 video_in_1),}$(msg_cut 4000 video_in_1),$(msg_cut 9000 video_in_0),$(msg_fade 14000 video_in_1),$(msg_fade 19000 video_in_0),
         [24000,{\"type\":\"SET_PVW\",\"mixerInput\":\"video_in_1\",\"cmdId\":\"p24\"}],
         [25000,{\"type\":\"TAKE\",\"transitionType\":\"fade\",\"durationMs\":1000,\"cmdId\":\"k25\"}],$(msg_cut 30000 video_in_0)]"
     stats
@@ -411,7 +346,8 @@ if [ "$MODE" = switch ]; then
     wait $p1 $p2
     sed "s/^/note: controller: /" "$OUT/controller.log"
     judge "the programme's flow under CUT and AUTO" "switch" "switch.rgb 3 3"
-    in_pgm "timeout 60 python3 -I /work/chain_check.py tones /runtime/switchsrt.ts" 2>&1 | sed 's/^/note: SRT output, /'
+    if [ -n "$AFV" ]; then judge "the SRT output's sound against the picture, audio-follows-video on," followlag "switchsrt.ts"
+    else in_pgm "timeout 60 python3 -I /work/chain_check.py tones /runtime/switchsrt.ts" 2>&1 | sed 's/^/note: SRT output, /'; fi
     judge "the SRT output through the switches" switch "switchsrt.ts 3 3"
     exit $RC
 fi

@@ -57,7 +57,7 @@ State as of 2026-12-01. Versions: Nandi engine 1.1.0-beta.2-skandha.3 (GStreamer
 | R37 | - | Tests | ffmpeg's DASH demuxer on a live manifest ran far past the requested length | P3 | Upstream | Unverified | n/a |
 | R38 | - | Docs | `AGENTS.md` still says a flow registry is not built (the owner's file, not edited) | P3 | Integration | Reproduced | n/a |
 | R39 | - | Strom | One black picture (40 ms) at each cut back to camera A, with the CPU compositor (1 run of 3; none with the GPU compositor in 3 runs) | P3 | Integration | Reproduced once | n/a |
-| R40 | - | Strom, OpenLive | Sound stays on both cameras on CUT and fade unless audio-follows-video is switched on per input (`AFV_SET`); whether that is the right default for a demo is the owner's | P3 | Integration | Reproduced; not a defect until the AFV case has been run | n/a |
+| R40 | - | Strom, OpenLive | With audio-follows-video on, the sound switches 1.4 to 2.0 s after the picture on CUT and fade (0.5 to 1.1 s at a 1000 ms input delay); AFV also takes effect only at the first switch | P2 | Integration | Reproduced (3 runs, `openlive-chain.sh switch` with `AFV=1`); cause not found | n/a |
 | R41 | - | Nandi | An AAC block with `"encoder": "avenc_aac"` segfaults the engine at startup (encodebin reports a missing plugin); the same on the stock engine | P3 | Base | Reproduced (2026-12-01, stock and fixed) | no fix; `avenc_aac` is not usable from a channel's config |
 
 **Out of scope (owner):** MXL Fabrics (step 6, skipped 2026-11-24), multi-audio output (WP6, dropped 2026-11-26), NMOS registry, mixer-aware SCTE-35 routing (a feature that needs approval).

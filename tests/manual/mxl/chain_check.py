@@ -7,7 +7,8 @@ chain_check.py lipsync <file>          white flash against beep, picture minus s
 chain_check.py flowsync <log>          the same read straight from a pair of MXL flows (gst-launch -m output)
 chain_check.py flow <file|->           the box in pictures read straight from an MXL flow (raw 320x180 RGB)
 chain_check.py switch <file> [cuts fades]  cuts and fades between camera A (red) and camera B (blue) in the programme's pictures
-chain_check.py tones <file>            camera A's tone (left) and camera B's (right), level per second, from a capture
+chain_check.py followlag <file>        how long after each switch of picture the sound switches (audio-follows-video on)
+chain_check.py tones <file> [follow]   camera A's tone (left) and camera B's (right), level per second, from a capture; with `follow`, the sound must be the camera on air in every second away from a switch
 Prints one line; exit status 1 when it is not what the cameras send.
 """
 import array
@@ -219,17 +220,77 @@ def switch(path, want_cuts=0, want_fades=0):
     sys.exit(0 if counted and not bad and not black and not repeated and not skipped else 1)
 
 
-def tones(path):
-    """Level of camera A's tone (left, 440 Hz) and camera B's (right, 1 kHz) in each second, as the capture holds them."""
+def tones(path, follow=None):
+    """Level of camera A's tone (left, 440 Hz) and camera B's (right, 1 kHz) in each second, as the capture holds them.
+    With `follow`, the sound is also compared with the picture of the same capture: in a second whose pictures all show one
+    camera, and whose neighbours two seconds either way do too, the sound must be that camera's alone (the other's tone more
+    than 30 dB down)."""
     left, right = samples(path)
-    rows = []
+    levels = []
     for sec in range(len(left) // 48000):
         part = []
         for x in (left, right):
             seg = x[sec * 48000:(sec + 1) * 48000]
             part.append(10 * math.log10(max(sum(s * s for s in seg) / len(seg), 1e-12)) + 3.01)
-        rows.append(f"{part[0]:.0f}/{part[1]:.0f}")
-    print("left/right dB per second: " + " ".join(rows))
+        levels.append(part)
+    text = "left/right dB per second: " + " ".join(f"{a:.0f}/{b:.0f}" for a, b in levels)
+    if follow is None:
+        print(text)
+        return
+    pics, _ = frames(path)
+    labs = [label(f) for f in pics]
+    shown = []
+    for sec in range(len(levels)):
+        one = set(labs[sec * 25:(sec + 1) * 25])
+        shown.append(next(iter(one)) if len(one) == 1 and next(iter(one)) in "AB" else "?")
+    heard = ["A" if a > -30 and b < -30 else "B" if b > -30 and a < -30 else "?" for a, b in levels]
+    checked = wrong = 0
+    bad = []
+    for sec in range(2, len(levels) - 2):
+        if all(shown[k] == shown[sec] and shown[k] in "AB" for k in range(sec - 2, sec + 3)):
+            checked += 1
+            if heard[sec] != shown[sec]:
+                wrong += 1
+                bad.append(f"second {sec}: picture {shown[sec]}, sound {heard[sec]} ({levels[sec][0]:.0f}/{levels[sec][1]:.0f} dB)")
+    print(f"{text}; sound follows picture in {checked - wrong} of {checked} steady seconds" + (f" ({'; '.join(bad[:6])})" if bad else ""))
+    sys.exit(0 if checked and not wrong else 1)
+
+def followlag(path):
+    """When the sound goes from one camera to the other against when the picture does, switch by switch (milliseconds,
+    positive: the sound is late). Sound is read in 40 ms steps: camera A's tone is on the left, camera B's on the right."""
+    left, right = samples(path)
+    step = 1920
+    audio = []
+    for i in range(0, len(left) - step, step):
+        db = [10 * math.log10(max(sum(s * s for s in x[i:i + step]) / step, 1e-12)) for x in (left, right)]
+        audio.append("A" if db[0] > db[1] + 10 else "B" if db[1] > db[0] + 10 else "x")
+    pics, _ = frames(path)
+    labs = [label(f) for f in pics]
+
+    def changes(seq, unit_ms, skip):
+        out, last, mid_start = [], None, None
+        for i, c in enumerate(seq):
+            if c in "AB":
+                if last is not None and c != last:
+                    start = mid_start if mid_start is not None else i
+                    out.append(((start + i) / 2 * unit_ms, last + c))
+                last, mid_start = c, None
+            elif last is not None and mid_start is None:
+                mid_start = i
+        return out
+    p, a = changes(labs, 40, "?"), changes(audio, 40, "x")
+    if not p or not a:
+        sys.exit(f"{len(p)} picture changes, {len(a)} sound changes")
+    pairs, used = [], set()
+    for t, kind in p:
+        near = [(abs(u - t), k, u) for k, (u, k2) in enumerate(a) if k not in used and k2 == kind]
+        if near:
+            _, k, u = min(near)
+            used.add(k)
+            pairs.append((kind, int(u - t)))
+    lags = [x for _, x in pairs]
+    print(f"picture changes {len(p)}, sound changes {len(a)}; sound minus picture, ms: " + ", ".join(f"{k} {x:+d}" for k, x in pairs))
+    sys.exit(0 if lags and max(abs(x) for x in lags) <= 500 else 1)
 
 
 def lipsync(path):
@@ -254,4 +315,4 @@ def lipsync(path):
     report(flashes, beeps)
 
 
-{"picture": picture, "sound": sound, "lipsync": lipsync, "flowsync": flowsync, "flow": flow, "switch": switch, "tones": tones}[sys.argv[1]](sys.argv[2], *sys.argv[3:])
+{"picture": picture, "sound": sound, "lipsync": lipsync, "flowsync": flowsync, "flow": flow, "switch": switch, "tones": tones, "followlag": followlag}[sys.argv[1]](sys.argv[2], *sys.argv[3:])
