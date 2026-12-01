@@ -4,10 +4,10 @@ Done on 2026-11-27, before step 4 (the lip-sync findings below are of 2026-11-30
 [project-status.md](../../project-status.md#after-step-5-openlive-and-strom-integration-one-host): real Nandi channels feed the mixer and
 encode its programme. (This is step 5 of the OpenLive / Strom work, not Step 5 of the MXL plan.) Strom as in
 [02-strom-blocks.md](02-strom-blocks.md), OpenLive as in [03-openlive-backend.md](03-openlive-backend.md); the Nandi images are
-`utpl/transcoder-test:mxl`, as built before the engine change described under [lip-sync](#lip-sync).
+`utpl/transcoder-test:mxl`, as built before the engine change described under [lip-sync](#lip-sync); the runs of 2026-12-01 there also use the rebuilt image.
 
 **Result:** the chain works on one host with no change to the engine, OpenLive or (when first run) Strom. Pictures and sound arrive on every
-output, but it is not yet good enough: sound is behind the picture by 36 to 103 ms, over the limit in a third of the starts
+output, but it is not yet good enough: sound is behind the picture by 27 to 103 ms, over the limit in a third of the starts
 ([below](#lip-sync)), and the mixer repeats pictures, mostly at 1080p25 and under load ([below](#repeated-pictures-from-the-mixer)). Two faults in the Strom MXL
 blocks, found while looking for the cause, are fixed ([02](02-strom-blocks.md)).
 
@@ -44,7 +44,7 @@ reactivates the production under the running programme channel.
 | Production deactivated and activated again | programme channel stays up, reattaches, all outputs pass again |
 | Ad markers made in the programme channel | `CUE-OUT` and `CUE-IN` in both HLS renditions, both `splice_insert` sections on PID 500 of SRT (one failed run, [below](#open)) |
 | A source naming a SCTE-35 data flow | refused by OpenLive (400) |
-| Lip-sync, camera source to SRT output | picture 36 to 103 ms ahead of sound, 15 runs; **over the 80 ms limit in 5**, cause not traced; a separate fault of the MXL input (0.8 s) is fixed ([below](#lip-sync)) |
+| Lip-sync, camera source to SRT output | picture 36 to 103 ms ahead of sound, 15 runs; **over the 80 ms limit in 5**; 30 more runs on 2026-12-01: 27 to 98 ms, over in 11; cause not traced; a separate fault of the MXL input (0.8 s) is fixed ([below](#lip-sync)) |
 | The same source through one Nandi engine, no mixer | picture 40 to 64 ms ahead of sound, four runs |
 | Mixer input delay of 200 ms | sound and picture pass on all outputs (first 20 s only) |
 | 1080p25 | picture, sound, ad markers and restarts pass; repeated pictures, below (lip-sync not measured) |
@@ -76,7 +76,7 @@ ms in 1 start of 10 (the others 20 to 48 ms of sound behind the picture).
   apart). Run on 2026-11-30 on a copy of the tests in `utpl/transcoder-test:mxl`: on the installed engine, 30 starts, 3 failed (starts 19,
   24 and 30, at 752 to 782 ms; the other 27 read -69 to -30 ms); on the fixed engine (scratch build), 30 starts all good (-40 to -3 ms),
   and two more runs of 10 (-67 to -25 ms). The whole MXL input suite, `input/01` to `15`, passes on the fixed engine, 15 of 15.
-- **Verified in a scratch build of the engine** (since 2026-11-30 `utpl/transcoder:mxl` and the Nandi UI container have the fix; `utpl/transcoder-test:mxl` does not yet): 30 starts, all good
+- **Verified in a scratch build of the engine** (`utpl/transcoder:mxl` and the Nandi UI container have the fix since 2026-11-30, `utpl/transcoder-test:mxl` since 2026-12-01; the old test image is kept as `utpl/transcoder-test:mxl-before-lipsync-fix`): 30 starts, all good
   (sound 38 to 75 ms behind the picture, median 57); then 10 starts of each engine alternating against one camera: installed median 38 ms
   (28 to 64), fixed median 35 ms (25 to 55), so the fix adds no delay.
 - Not seen in the 15 chain runs below (all had sound behind the picture), so it is not what made them differ.
@@ -89,6 +89,24 @@ first runs read 43 to 59 ms and were taken as the whole spread; that was wrong. 
 Strom's MXL Output puts each picture in the nearest grain (up to 20 ms either way) while sound keeps its sample position. That was
 suggested as the cause and checked: it is not. In the no-Strom lab the late sound was still 25 to 75 ms, some readings over the R37 limit,
 so a part of it is in the Nandi engine and the MXL path, and not fixed. How much each stage adds has not been separated.
+
+**The chain with both engines, 2026-12-01.** `openlive-chain.sh sync` with the GPU compositor, 15 runs on the old test image and 15 on
+the rebuilt one, alternating. The source now flashes and beeps every four seconds (with one flash a second, sound 0.8 s early would read
+as 0.2 s late). Medians, with ranges; "late" is sound behind picture.
+
+| Read at | Old engine | Fixed engine |
+|---|---|---|
+| Camera A's flows | 12 ms early (40 early to 3 late) | level (40 early to 3 late) |
+| Added by the mixer (its flows against the camera's) | 24 to 26 ms late | 24 to 26 ms late |
+| Added after the mixer (SRT output against the mixer's flows) | 61 ms late (39 to 76) | 65 ms late (40 to 77) |
+| SRT output, end to end | 69 ms late (28 to 98); over 80 ms in 4 of 15 | 79 ms late (27 to 96); over 80 ms in 7 of 15 |
+
+- **The engine fix makes no difference to this.** The 10 ms between the end-to-end medians is mostly which camera reading each run
+  happened to get; what is added after the mixer differs by 3 ms in the mean. The 0.8 s fault did not show in either set.
+- The mixer adds the same 25 ms in all 30 runs. The part after the mixer (MXL input, encoders, muxer, SRT) is the larger one and the one
+  that varies from start to start. Flows are read by their timestamps and the SRT output by decoding it, so that part also holds any
+  difference between the two ways of reading.
+- Other containers ran on the host during part of these runs.
 
 ## Repeated pictures from the mixer
 
@@ -120,8 +138,12 @@ through the API alone stops after five minutes. The test stack sets 3600; a depl
 ## Open
 
 - Repeated pictures from the mixer, more under load: cause not found.
-- Lip-sync: 36 to 103 ms of late sound in the chain, cause not traced. The engine fix is run in a scratch build only (test 15 and the whole MXL input suite pass on it); `utpl/transcoder:mxl` and the Nandi UI container rebuilt with it on 2026-11-30, `utpl/transcoder-test:mxl` not yet.
-- The HLS renditions' media sequence numbers drift apart (3 apart after 12 minutes). Not looked into.
+- Lip-sync: 27 to 103 ms of late sound in the chain over 45 runs, cause not traced. The mixer adds 25 ms and the stages after it 39 to 77 ms
+  ([above](#lip-sync)). The fix of the MXL input does not change it.
+- The HLS renditions' media sequence numbers drift apart (3 apart after 12 minutes). Seen in the 25-round ad-marker run (`cues`), so with
+  repeated splices; the two renditions' timestamps still agreed. Not tried with a player. A likely cause, from reading the code and not
+  reproduced: the 360p HLS rendition has the same settings as the DASH one, so the two share an encoder, and it gets DASH's keyframe
+  requests too, which the 720p rendition does not.
 - The ad-marker check failed once in eight full runs: the return cue gave no `CUE-IN` and one section on SRT. The log was not kept. The
   test now waits for a locked event database and reports a failed insert. Then 25 rounds: 24 passed; the one that failed was the test's
   timing. The first failure was not reproduced, and its cause is not known.

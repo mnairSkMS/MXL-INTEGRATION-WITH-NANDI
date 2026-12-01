@@ -11,8 +11,8 @@
 # run: every output carries camera A's picture, picture for picture, and both cameras' sound; ad markers made in the
 # programme channel reach HLS and SRT; camera A's channel is killed and restarted; the production is deactivated and
 # activated again under the running programme channel.
-# sync: camera A flashes and beeps once a second and camera B is silent; picture against sound in camera A's flows, in
-# the mixer's flows and on the SRT output.
+# sync: camera A flashes and beeps every four seconds and camera B is silent; picture against sound in camera A's flows,
+# in the mixer's flows and on the SRT output. (With a flash every second, sound 0.8 s early would read as 0.2 s late.)
 # flows: no encode checks; for SECONDS_TO_READ (120) seconds the pictures are counted, side by side, of camera A's flow, the
 # mixer's flow, and camera A passed through Strom without the mixer (MXL Input -> MXL Output), once per delay in
 # PASS_DELAYS ("500 480"). The pictures are counted as they are read, so the reading can be long.
@@ -87,8 +87,8 @@ JSON
 }
 W=${SIZE%x*}; H=${SIZE#*x}
 if [ "$MODE" = sync ]; then
-    VIDEO_A="color=c=black:s=$SIZE:r=25,geq=lum='if(lt(mod(T,1),0.08),235,16)':cb=128:cr=128"
-    AUDIO_A="aevalsrc='if(lt(mod(t,1),0.04),0.5*sin(2*PI*1000*t),0)':s=48000:c=stereo"
+    VIDEO_A="color=c=black:s=$SIZE:r=25,geq=lum='if(lt(mod(T,4),0.08),235,16)':cb=128:cr=128"
+    AUDIO_A="aevalsrc='if(lt(mod(t,4),0.04),0.5*sin(2*PI*1000*t),0)':s=48000:c=stereo"
     AUDIO_B="anullsrc=r=48000:cl=stereo"
 else
     # red, with a white box that moves 16 pixels (of 1280) every picture, so a repeated or lost picture shows
@@ -347,11 +347,11 @@ flow_sync() {  # flow_sync <name> <seconds> <video flow> <audio flow>
 }
 if [ "$MODE" = sync ]; then
     stats
-    flow_sync camera 22 $CAM_A $AUD_A &
+    flow_sync camera 30 $CAM_A $AUD_A &
     p1=$!
-    flow_sync mixer 22 $PGM $PGM_AUD &
+    flow_sync mixer 30 $PGM $PGM_AUD &
     p2=$!
-    capture sync 20 "$SRT_URL"
+    capture sync 28 "$SRT_URL"
     wait $p1 $p2
     judge "camera A's flows" flowsync camera.log
     judge "the mixer's flows" flowsync mixer.log

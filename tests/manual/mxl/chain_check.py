@@ -75,7 +75,7 @@ def flowsync(path):
 
 def report(flashes, beeps):
     d = sorted((f - min(beeps, key=lambda b: abs(b - f))) * 1000 for f in flashes) if beeps else []
-    d = [x for x in d if abs(x) < 500]
+    d = [x for x in d if abs(x) < 2000]
     if len(d) < 3:
         sys.exit(f"only {len(d)} flash and beep pairs ({len(flashes)} flashes, {len(beeps)} beeps)")
     median = d[len(d) // 2]
