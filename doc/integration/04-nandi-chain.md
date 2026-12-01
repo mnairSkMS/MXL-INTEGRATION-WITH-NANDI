@@ -109,8 +109,24 @@ as 0.2 s late). Medians, with ranges; "late" is sound behind picture.
 - Other containers ran on the host during part of these runs.
 
 **Part of it is the AAC encoder (2026-12-01).** `fdkaacenc` made the sound of every output 43 ms late, with or without MXL. Fixed in
-the engine ([11](../codebase/11-audio-and-dolby-processing.md)); the chain has not been run with the fix yet, and the images have not
-been rebuilt.
+the engine ([11](../codebase/11-audio-and-dolby-processing.md)); the images have not been rebuilt.
+
+**The chain with the AAC fix, 2026-12-01.** `openlive-chain.sh sync` with the GPU compositor, 15 runs on the installed engine and 15 on a
+scratch build of the fixed one (`ENGINE_BUILD`, same image otherwise), alternating, each from a cold start. "Late" is sound behind picture.
+
+| Read at | Installed engine | AAC fix |
+|---|---|---|
+| Camera A's flows | 12 ms early (1 late to 40 early) | 5 ms early (1 late to 39 early) |
+| The mixer's flows | 14 ms late (15 early to 26 late) | 20 ms late (15 early to 26 late) |
+| SRT output, end to end | 60 ms late (26 to 106); over 80 ms in 4 of 15 | 29 ms late (3 early to 48 late); over 80 ms in 0 of 15 |
+
+- Within a pair the SRT reading was 28 ms earlier with the fix (median; mean 33 ms, 15 pairs). The encoder's delay is 43 ms; the readings
+  of one engine spread over about 60 ms from start to start, so 15 pairs put the shift at 33 ms give or take 7: consistent with 43 ms.
+- The two readings before the encoders are as they were, as they should be: the fix is in the programme channel's encoders only.
+- **The remaining spread is not the encoder.** The camera readings still vary from start to start (about 40 ms), and the mixer still adds
+  about 25 ms; the sound is 29 ms late at the median, inside the 80 ms limit in all 15 runs, but this is 15 runs and not a soak.
+- These runs used `STROM_GPU=1`, the same as the earlier comparison. The runs were interleaved with CUT/AUTO runs and AAC cases, one at a
+  time (the host lock), so the host was never loaded by two jobs.
 
 ## Repeated pictures from the mixer
 
