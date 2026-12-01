@@ -85,6 +85,8 @@ Start with config/parser and unit checks, then one representative scenario per f
 
 The playlist/API smoke procedure, deterministic fixture, exact REST assertions, and output-media checks are recorded in [28](28-playlist-input-api-runtime-verification.md). Reuse that behavior in automated tests: compare effective input versus file-config counts, wait for asynchronous `currentStreamId`, capture output, and decode a frame from each selected source.
 
+Run on 2026-12-01 with the AAC delay compensation ([11](11-audio-and-dolby-processing.md)), a scratch engine build in the test image, whole directories one after another: `audio` 13 of 13 on the fixed engine (12 of 13 on stock, the one failure being `audio/aac_delay`, which needs the fix); `mxl/input` 15 of 15, `mxl/tap` 15 of 15, `mxl/programme` 7 of 7; 104 of 114 in all. The 10 failures: `ad_insertion/splice_insert/mpegts`, `overlay/static`, `proto/standard/{hls,srt-caller,srt-listener,udp}/hls`, `squeeze/aston_band`, `squeeze/l_band`, `scte/hls/stream` and `scte/filter/passthrough`. The first nine fail on stock too (`scte/hls/stream` only some of the time). `scte/filter/passthrough` passed in the earlier stock run but, run alone six times on each engine, fails six of six on both with 2 of 3 SCTE events in the output, so it is not the change; why it passed earlier is not known.
+
 ## Adding a test
 
 Make fixtures deterministic, use isolated ports/files, enforce cleanup, assert media results, retain debug artifacts on failure, and add rows to [the feature catalog](02-feature-catalog.md) and [implementation index](26-implementation-index.md).
