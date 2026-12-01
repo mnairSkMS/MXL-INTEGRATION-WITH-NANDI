@@ -32,6 +32,7 @@
 # $WM_TAG, or the variant when that is not set. WM_ENV="NAME=value ..." sets environment variables for the process
 # (for example MALLOC_ARENA_MAX=2), and WM_TAG then tells the runs apart.
 
+[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (CLAUDE.md)
 VARIANT="${1:-programme}"
 
 if [ "$1" = "--inside" ]; then

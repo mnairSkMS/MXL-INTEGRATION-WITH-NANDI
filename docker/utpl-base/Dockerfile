@@ -57,6 +57,10 @@ RUN \
             debuild -us -uc -i -I && \
             mv ../*.deb /tmp/built/deb
 
+# Compiler parallelism is bounded: every cargo build below honours CARGO_BUILD_JOBS (see CLAUDE.md).
+ARG BuildJobs=4
+ENV CARGO_BUILD_JOBS=${BuildJobs}
+
 # Compilation of extra Rust plugins (fallbackswitch).
 #
 # CMAF DASH output: dashsink2 exists only after the GStreamer 1.24 tags and needs a newer Rust than
@@ -170,6 +174,8 @@ RUN [ "${ENABLE_MXL}" = "1" ] || exit 0; \
         echo "Patching MXL with: $patchFile" && git apply --verbose "$patchFile" || exit 1; \
     done
 
+# The cargo builds below use MXL_JOBS jobs, like the C++ build above.
+ENV CARGO_BUILD_JOBS=${MXL_JOBS}
 RUN [ "${ENABLE_MXL}" = "1" ] || exit 0; \
     cd /opt/mxl-src/rust && \
     /root/.cargo/bin/cargo build --release --locked -p gst-mxl-rs --features mxl/mxl-not-built && \

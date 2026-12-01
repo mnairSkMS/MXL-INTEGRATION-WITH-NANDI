@@ -27,6 +27,9 @@ services:
     build:
       context: .
       dockerfile: docker/utpl-transcoder/Dockerfile
+      args:
+        # at most four compiler jobs (CLAUDE.md); image builds that need the memory cap go through docker/build-docker.sh
+        BuildJobs: "4"
     image: ${TRANSCODER_IMAGE:-skandha-transcoder:local}
     container_name: ${CONTAINER_NAME:-skandha-transcoder}
     restart: unless-stopped

@@ -2,6 +2,9 @@ ARG BaseImageTag=latest
 
 FROM utpl/base:${BaseImageTag} as gstreamer-test-builder
 
+# Compiler parallelism is bounded (roughly 1 GB per compiler process); see CLAUDE.md. Raise with --build-arg BuildJobs=N.
+ARG BuildJobs=4
+
 RUN \
     sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources && \
     apt update
@@ -46,7 +49,7 @@ RUN \
     mkdir -p build && \
     cd build && \
     cmake -DGST_PLUGINS_DIR=/tmp/built/gstreamer/dlbpat .. && \
-    make -j && \
+    make -j"${BuildJobs}" && \
     make install && \
     echo -n "$(pkg-config --variable=pluginsdir gstreamer-1.0)" > /tmp/built/gstreamer/plugin-dir.txt
 

@@ -17,6 +17,7 @@
 # The registry is the engine API's own flow listing (api/src/transcoder_api/services/mxl.py) behind a few lines of HTTP,
 # in a container of its own: it has to find writers that /proc/locks does not show it.
 
+[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (CLAUDE.md)
 MODE="${1:-run}"
 NANDI="${NANDI_IMAGE:-utpl/transcoder-test:mxl}"
 if [ "$MODE" = noblocks ]; then STROM="${STROM_IMAGE:-strom-mxl:0df2e4b-mxl1.1.0}"

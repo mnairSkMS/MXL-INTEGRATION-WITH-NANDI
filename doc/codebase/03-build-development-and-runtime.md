@@ -6,6 +6,17 @@
 
 `lib/utpl/CMakeLists.txt` links GStreamer core/app/pbutils/controller/mpegts, FFmpeg libraries, TSDuck, PC/SC, spdlog, Boost URL, pugixml, and cpr. The application adds nlohmann/json, Boost program options, SQLiteCpp, gRPC, and Protobuf.
 
+## Limits for builds and test runs
+
+Image builds, compiles and test suites run one at a time, on the capped buildx builder (`strom-capped`: 6 GiB, swap off) or in
+containers of at most 6 GiB with swap off, with four compiler jobs. `docker/lib/heavy.sh` holds the limits; the entrypoints are
+`docker/build-docker.sh` (the `utpl/*` images), `docker/strom-mxl/build.sh`, `docker/openlive-mxl/build.sh`,
+`docker/build-engine-scratch.sh` (a scratch engine build), `tests/run-in-container.sh` (a suite), `docker/with-heavy-lock.sh` (any
+other command) and the scripts in `tests/manual/`. The capped builder cannot see images built on the host, so each local `FROM`
+image is exported and passed as a named build context. `BuildJobs`, `MXL_JOBS` and `CARGO_BUILD_JOBS` bound `make` and `cargo` in the
+Dockerfiles. Operating rules: [CLAUDE.md](../../CLAUDE.md). Added 2026-12-01; checked with dry runs, a lock test, the memory-flag
+rewriting and `docker buildx build --check` of the edited Dockerfiles, not with a build.
+
 ## Reproducible current-source build
 
 ```bash

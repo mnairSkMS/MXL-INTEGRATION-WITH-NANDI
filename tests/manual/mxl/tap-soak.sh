@@ -14,6 +14,7 @@
 #   MXL_ENGINE_BUILD_DIR_HOST=/var/tmp/utpl-build-mxl/rwdi tests/manual/mxl/tap-soak.sh 5
 #       runs an engine built in a scratch directory instead of the one in the image
 
+[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (CLAUDE.md)
 if [ "$1" = "--inside" ]; then
     SOAK_MINUTES="${SOAK_MINUTES:-20}"
     . /tests/framework/mxl.sh

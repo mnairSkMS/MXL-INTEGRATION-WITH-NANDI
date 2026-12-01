@@ -2,6 +2,9 @@ ARG BaseImageTag=latest
 
 FROM utpl/devel:${BaseImageTag} as transcoder-builder
 
+# Compiler parallelism is bounded (roughly 1 GB per compiler process); see CLAUDE.md. Raise with --build-arg BuildJobs=N.
+ARG BuildJobs=4
+
 # Copy sources
 COPY transcoder  /tmp/src/transcoder
 COPY version.txt /tmp/src/
@@ -12,7 +15,7 @@ RUN \
     mkdir -p build && \
     cd build && \
     cmake -DCMAKE_BUILD_TYPE=Release .. && \
-    make -j && \
+    make -j"${BuildJobs}" && \
     DESTDIR=/tmp/license_tools make install-license-tools
 
 FROM utpl/base:${BaseImageTag} as license-toolkit

@@ -18,6 +18,7 @@
 # PASS_DELAYS ("500 480"). The pictures are counted as they are read, so the reading can be long.
 # cues: only the ad markers, ROUNDS (25) times over in one programme channel.
 
+[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (CLAUDE.md)
 MODE="${1:-run}"
 NANDI="${NANDI_IMAGE:-utpl/transcoder-test:mxl}"
 STROM="${STROM_IMAGE:-strom-mxl:0df2e4b-mxlblocks-mxl1.1.0}"

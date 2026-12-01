@@ -28,6 +28,7 @@ RUN apt-get update -qq \
 
 ARG RUST_CHANNEL=1.98.1
 ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_BUILD_JOBS=4 \
     CARGO_HOME=/usr/local/cargo \
     CARGO_TARGET_DIR=/target \
     PATH=/usr/local/cargo/bin:$PATH \

@@ -7,6 +7,7 @@
 #   tests/manual/mxl/baseline.sh [image] [outputs 1|2] [warm-up s] [measure s]
 #   default: utpl/transcoder-test:baseline 2 15 30
 
+[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (CLAUDE.md)
 IMAGE="${1:-utpl/transcoder-test:baseline}"
 OUTPUTS="${2:-2}"
 WARM="${3:-15}"

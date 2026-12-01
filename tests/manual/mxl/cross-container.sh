@@ -9,6 +9,7 @@
 #
 #   tests/manual/mxl/cross-container.sh [image]      default image: utpl/transcoder-test:mxl
 
+[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (CLAUDE.md)
 IMAGE="${1:-utpl/transcoder-test:mxl}"
 FLOW=5fbec3b1-1b0f-417d-9059-8b94a47197ed
 VOL=mxl-cross-test-$$

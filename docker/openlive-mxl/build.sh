@@ -12,6 +12,7 @@ set -euo pipefail
 OPENLIVE_REPO="${OPENLIVE_REPO:-https://github.com/Eyevinn/open-live}"
 OPENLIVE_PIN="${OPENLIVE_PIN:-31fe60c}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$HERE/../lib/heavy.sh"   # capped builder, one heavy job at a time (CLAUDE.md)
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/openlive-build-XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -25,5 +26,6 @@ done
 
 TAG="open-live:${OPENLIVE_PIN}-mxl"
 echo "== building ${TAG}"
-docker build -t "$TAG" "$WORK/open-live"
+heavy_lock "openlive-mxl build" || exit 1
+heavy_build -f "$WORK/open-live/Dockerfile" -t "$TAG" "$WORK/open-live"
 echo "done: ${TAG}"
