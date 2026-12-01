@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Lip-sync through the loopback. The source flashes the picture and beeps at the same instants. Channel A
 # publishes its programme as MXL flows, channel B reads them and encodes them. The flash-to-beep offset is
-# measured in A's programme flows, in A's on-air output and in B's output. Both channels' encoders add
-# their own delay to the audio (about 43 ms each), so B's output is compared with A's: reading the flows
+# measured in A's programme flows, in A's on-air output and in B's output. Both channels' encode stages add
+# an offset of their own (fdkaacenc alone 43 ms, until the engine made up for it), so B's output is compared with A's: reading the flows
 # and putting them on B's timeline must not add more than two frames (80 ms) to it. The limit is provisional (Gate A).
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )

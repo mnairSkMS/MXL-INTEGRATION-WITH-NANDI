@@ -108,6 +108,10 @@ as 0.2 s late). Medians, with ranges; "late" is sound behind picture.
   difference between the two ways of reading.
 - Other containers ran on the host during part of these runs.
 
+**Part of it is the AAC encoder (2026-12-01).** `fdkaacenc` made the sound of every output 43 ms late, with or without MXL. Fixed in
+the engine ([11](../codebase/11-audio-and-dolby-processing.md)); the chain has not been run with the fix yet, and the images have not
+been rebuilt.
+
 ## Repeated pictures from the mixer
 
 Reading camera A's flow and the mixer's output flow side by side, camera A's flow had no repeated or skipped picture in any reading; the

@@ -4,7 +4,7 @@
 # one pipeline so they share a timeline) and in the channel's on-air output. The programme flows are
 # taken before the encoders, so they must stay within 80 ms (two frames) of the source's own offset.
 # The on-air output is printed for comparison only: it comes after the AAC and H.264 encoders and the
-# muxer, which add an offset of their own (the AAC encoder alone delays the sound by about 43 ms).
+# muxer, which add an offset of their own (an unpatched fdkaacenc alone delays the sound by 43 ms).
 # The numbers are printed as RESULT lines. The limit is provisional (Gate A).
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )

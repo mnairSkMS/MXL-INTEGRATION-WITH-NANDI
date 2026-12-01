@@ -110,6 +110,7 @@ This index maps common concepts to their primary implementation. It is intention
 | Rundown endpoint and Postman guide | All `/rundowns/*` REST routes | [Rundown API Guide](../api/RUNDOWN_API_GUIDE.md) |
 | Default parameterised compose deployment | `docker-compose.yml`, `.env.example` (`CHANNEL`, `UI_BIND`, `TRANSCODER_IMAGE`, `LICENSE_FILE`, `PLAYLIST_BOOTSTRAP_FILE`, `*_HOST_PORT`) | [03 build and runtime](03-build-development-and-runtime.md) |
 | VLC-compatible host preview relay | `docker-compose.ad-insertion.yml` FFmpeg single-slice video re-encode with AAC/data passthrough | [10 video processing](10-video-processing.md), [playlist operator guide](../playlist/README.md) |
+| AAC encoder delay compensation | `transcoder/lib/utpl/src/utpl/transcoder/channel/processor/transcoder/flowline.cpp`, `tests/tests/audio/aac_delay` | [11 audio](11-audio-and-dolby-processing.md) |
 | Input/config REST runtime evidence | Current-source image, deterministic M3U8/TS fixtures, decoded UDP captures | [28 runtime verification](28-playlist-input-api-runtime-verification.md) |
 | SQLite ORM/provider/DAO | `api/src/transcoder_api/model/db.py`, `app/src/application/event/provider/sqlite*` | [15 events](15-events-overlays-slates-and-squeeze.md), [17 control plane](17-rest-grpc-and-sqlite-control-plane.md) |
 | Operator dashboard and static previews | `api/src/transcoder_api/static/operator.{html,css,js}`, `static/graphics/` | [17 control plane](17-rest-grpc-and-sqlite-control-plane.md) |

@@ -25,6 +25,7 @@ namespace utpl {
                 pipeline::PadPtr             _encoderInputPad;
                 transcoder::StreamParameters _outputParameters;
                 Container                    _outputContainer;
+                guint64                      _aacDelay = 0;
 
                 std::unordered_map<transcoder::OutputStream *, pipeline::PadPtr> _outputs;
                 std::vector<pipeline::ElementPtr> _filters;

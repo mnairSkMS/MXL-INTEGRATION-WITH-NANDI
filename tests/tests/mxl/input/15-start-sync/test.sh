@@ -49,7 +49,7 @@ for i in $(seq 1 $STARTS); do
     mxl_stop $pid_b
     read -r ms n <<< "$(offset_of $MXL_TMP/b$i.ts)"
     all+="$ms "
-    # the encoder's own delay puts the sound about 43 ms after the picture; the fault was several hundred
+    # the AAC encoder moves the sound by 43 ms between a patched and an unpatched image; the fault was several hundred
     if [ "${n:-0}" -lt 2 ]; then mxl_fail "start $i: could not measure (pairs ${n:-0})"
     elif ! awk -v d="$ms" 'BEGIN { if (d < 0) d = -d; exit !(d <= 200) }'; then mxl_fail "start $i: flash minus beep is $ms ms; limit 200"
     fi

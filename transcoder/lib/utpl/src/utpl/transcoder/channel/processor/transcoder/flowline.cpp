@@ -28,6 +28,26 @@ static GstPadProbeReturn _dropUpstreamKeyUnitRequest(GstPad *, GstPadProbeInfo *
     return GST_PAD_PROBE_OK;
 }
 
+// AAC encoders put a delay of their own in front of the signal and stamp their output as if there were none, so the sound
+// of an output comes out that much behind the picture (measured with flash and beep, same at 44.1 and 48 kHz:
+// fdkaacenc 43 ms = 2048 samples, voaacenc about 33 ms, avenc_aac 21 ms = 1024 samples). The encoder's input is stamped
+// that much earlier, which puts the decoded sound where it belongs. Returns 0 for an encoder that is not known.
+static guint64 _aacEncoderDelaySamples(const std::string &encoder) {
+    if (encoder == "fdkaacenc") {
+        return 2048;
+    }
+
+    if (encoder == "voaacenc") {
+        return 1600;
+    }
+
+    if (encoder == "avenc_aac") {
+        return 1024;
+    }
+
+    return 0;
+}
+
 transcoder::TranscodingFlowline::TranscodingFlowline(const std::string &name, Container container, const transcoder::StreamParameters &outParameters) : _name(name), _outputParameters(outParameters) {
     this->_outputContainer = container;
 }
@@ -252,6 +272,11 @@ void transcoder::TranscodingFlowline::prepare(const transcoder::StreamParameters
                             auto *gstEncoderClass = (GObjectClass *) g_type_class_ref(gst_element_factory_get_element_type(encoderFactory));
 
                             for (auto &prop : encoderParams.getProperties()) {
+                                // the engine's own setting, not the encoder's
+                                if (prop.first == "compensate-delay") {
+                                    continue;
+                                }
+
                                 auto *gstParamSpec = g_object_class_find_property(gstEncoderClass, prop.first.c_str());
                                 if (! gstParamSpec) {
                                     WARN(("Encoder '{}' hasn't the '{}' property", encoderParams.getName(), prop.first));
@@ -301,6 +326,18 @@ void transcoder::TranscodingFlowline::prepare(const transcoder::StreamParameters
 
             this->_encoder->setProperty("profile", profile);
         }
+
+        // "compensate-delay": "false" among the encoder's properties leaves the encoder's delay in.
+        if (isAudio && this->_outputParameters.getCodec() == Codec::AAC) {
+            const auto &encoderParams = _outputParameters.getEncoderParameters();
+            const auto off = encoderParams.getProperties().find("compensate-delay");
+            const auto samples = (off != encoderParams.getProperties().end() && off->second == "false") ? guint64(0) : _aacEncoderDelaySamples(encoderParams.getName());
+            const auto rate    = this->_outputParameters.getAudioParameters().getRate();
+
+            if (samples > 0 && rate > 0) {
+                this->_aacDelay = gst_util_uint64_scale(samples, GST_SECOND, rate);
+            }
+        }
     }
 
     if (! this->_filters.empty()) {
@@ -315,6 +352,13 @@ void transcoder::TranscodingFlowline::prepare(const transcoder::StreamParameters
 
     } else {
         this->_encoderInputPad = this->_encoder->getPads(false)[0];
+    }
+
+    if (this->_aacDelay > 0) {
+        // Negative offset: the input reaches the encoder earlier on the channel's time; set here, before anything flows.
+        LOG(("Stamping the input of the AAC encoder {} ms earlier to make up for the encoder's delay", this->_aacDelay / GST_MSECOND));
+
+        gst_pad_set_offset((*this->_encoderInputPad)->get(), -static_cast<gint64>(this->_aacDelay));
     }
 
     for (auto &pad : this->_encoder->getPads(false)) {
