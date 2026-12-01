@@ -163,7 +163,13 @@ in the SRT output (the cut to camera B was clean). Cause not known; it happened 
 with the GPU compositor and 490 to 560 % without. **Sound:** audio-follows-video is an operator's switch per input (`AFV_SET`); without it both cameras' tones stay at full level whichever
 camera is on air, and nothing changes at a cut. With it (`AFV=1`), the sound does switch, but late: 1.4 to 2.0 s after the picture at the
 default input delay of 500 ms (6 of 6 switches, cuts and fades alike), 0.5 to 1.1 s at 1000 ms; the ramp is 300 ms up and 50 ms down, so the
-ramp is not the reason, and the cause was not found. AFV also takes effect only at the first switch, not when it is turned on. With a
+ramp is not the reason. **Where the lag is not** (2026-12-01, demo stack, GPU compositor, the `volume` element of each channel's send to the main bus read from the
+host every 20 ms while the controller sent commands): the command reaches Strom at once (ACK `accepted` within 3 ms) and the channel's volume
+starts to change 75 ms after a CUT is sent; it is down in 50 to 100 ms and up again in 300 ms, as set. `AFV_SET` acts at once too: enabling
+it on the input that is not on air took that channel's volume to 0 within 60 ms. (An earlier note here, "AFV takes effect only at the first
+switch", was this same lag read on the output: the sound followed `AFV_SET` and the CUTs alike, about 2 s late.) So the delay is in the
+audio between that `volume` element and the output. What is known there: a `queue` of 200 ms (full, capped by 200 buffers) and the mixer's
+100 ms latency, about 0.3 s, which does not account for 1.4 to 2.0 s. The cause was not found. With a
 delay of 100 ms camera A's sound was missing altogether and the rest broke up (the delay is too short for the flows, as for pictures).
  The test drives the controller directly, not the Studio's screen. Not
 checked: 1080p, more than two cameras, FTB, graphics.
