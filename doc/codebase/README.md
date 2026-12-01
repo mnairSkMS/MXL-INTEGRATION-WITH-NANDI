@@ -75,7 +75,8 @@ elements MXL replaces or adds to, the illustrative performance cost of each chan
 per-layer change list.
 
 Open mismatches and their remediation are tracked in
-[27](27-known-gaps-contradictions-and-remediation.md).
+[27](27-known-gaps-contradictions-and-remediation.md). [43](43-issue-register.md) is the register
+of what is open across Nandi, MXL, Strom and OpenLive, with each item's status and whether it is deployed.
 
 ## Suggested routes
 

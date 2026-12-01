@@ -6,6 +6,7 @@
 #   tests/run-in-container.sh [suite]            e.g. mxl/input/15-start-sync, audio, mxl (everything: no argument)
 #       env: IMAGE         the test image (utpl/transcoder-test:latest)
 #            ENGINE_BUILD  a scratch engine build to test instead of the image's engine (mounted, MXL_ENGINE_BUILD_DIR set)
+#            MEDIA_DIR     files copied into the copy's media/ (the sample video the tests download is gone: HTTP 404)
 #            DOCKER_ENV    extra container environment, e.g. "STARTS=30 TEST_DISABLE_CLEANUP=1"
 #            HEAVY_DRY_RUN=1 prints the docker command and runs nothing
 #
@@ -26,6 +27,10 @@ else
     trap 'rm -rf "$COPY"' EXIT
     cp -r "$HERE/." "$COPY/"
     find "$COPY/tests" -type d -name tmp -prune -exec rm -rf {} + 2> /dev/null
+    if [ -n "${MEDIA_DIR:-}" ]; then
+        [ -d "$MEDIA_DIR" ] || { echo "MEDIA_DIR $MEDIA_DIR is not a directory" >&2; exit 1; }
+        mkdir -p "$COPY/media" && cp -r "$MEDIA_DIR/." "$COPY/media/"
+    fi
 fi
 
 env_args=()
