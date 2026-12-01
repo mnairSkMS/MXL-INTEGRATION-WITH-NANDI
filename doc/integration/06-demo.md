@@ -13,7 +13,8 @@ flow and makes HLS (720p and 360p), DASH (360p) and SRT (720p). Nandi, MXL, Stro
 ## Start
 
 ```
-STROM_GPU=1 tests/manual/mxl/demo-stack.sh          # the GPU compositor; leave STROM_GPU out for the CPU compositor
+tests/manual/mxl/demo-stack.sh                      # the CPU compositor: the demo's choice, so that it does not depend on the GPU
+STROM_GPU=1 tests/manual/mxl/demo-stack.sh          # the GPU compositor, far less CPU, needs the GPU
 cd ../open-live-studio && OPEN_LIVE_URL=http://127.0.0.1:18090 pnpm exec vite --port 5173      # Studio, branch mxl-sources-outputs
 ```
 
@@ -45,7 +46,7 @@ Ctrl-C stops the stack and removes its containers, volume and network. HLS and D
   AAC 48 kHz stereo (a first decode error on joining mid-stream, `non-existing PPS`, as with any SRT join before a keyframe).
 - A frame from HLS showed camera A's test pattern with its clock running.
 
-## Rehearsal of 30 minutes (2026-12-01, cold start, GPU compositor, 720p25, installed images)
+## Rehearsal of 30 minutes (2026-12-01, cold start, GPU compositor, 720p25, installed images; the CPU compositor is the demo's choice and was not yet run for 30 minutes)
 
 From a cold start with `PRECREATE=1`: the production activated, audio-follows-video was switched on for both inputs, and one controller
 connection sent a CUT or a one-second fade every 20 s for 30 minutes (89 switches: 89 executed, none rejected). A probe once a minute: the
@@ -56,6 +57,10 @@ measured: the pictures and sound during the run (black, repeated or skipped pict
 screen. A join of the SRT output shows decode errors (`non-existing PPS`) until the next keyframe, up to 2 s, as any SRT join does; in 21
 `ffprobe` joins after the run, one did not find the video stream in its probe time (the other 20 did), so a player may show nothing for
 a moment after connecting.
+
+`tests/manual/mxl/rehearse.sh` repeats this and prints a verdict (`DUR=1800 tests/manual/mxl/rehearse.sh`, `STROM_GPU=1` for the GPU). A two-minute
+run on the CPU compositor on 2026-12-01 passed (8 switches, all executed; HLS 31 to 32 segments a minute; 7 of 7 containers up; SRT video in
+5 of 5 probes); Strom used 390 to 628 % CPU there against 115 to 175 % with the GPU compositor, the programme channel 148 to 261 %.
 
 ## Switching, measured with the same stack ([04](04-nandi-chain.md#cut-and-auto-over-mxl-2026-12-01))
 
@@ -80,7 +85,9 @@ the CPU compositor 9 of 10 were clean and one had a single black picture at each
 
 ## Before the day
 
-1. Rebuild the images with the AAC fix (planned 2026-12-04, with the owner's approval; not the UI container without a separate yes):
+1. `DUR=1800 tests/manual/mxl/rehearse.sh` on the CPU compositor, on the host the demo will run on, with nothing else heavy running (planned
+   2026-12-02, then again on the rebuilt images).
+2. Rebuild the images with the AAC fix (planned 2026-12-04, with the owner's approval; not the UI container without a separate yes):
    `utpl/transcoder:mxl` and `utpl/transcoder-test:mxl`.
-2. Run `tests/manual/mxl/openlive-chain.sh switch` and `... sync` once on the rebuilt images, and `demo-stack.sh` from a cold start, then
+3. Run `tests/manual/mxl/openlive-chain.sh switch` and `... sync` once on the rebuilt images, and `demo-stack.sh` from a cold start, then
    Studio against it, ending with a recording of the outputs as a fallback.
