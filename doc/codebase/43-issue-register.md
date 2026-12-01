@@ -56,7 +56,7 @@ State as of 2026-12-01. Versions: Nandi engine 1.1.0-beta.2-skandha.3 (GStreamer
 | R36 | - | Chain | The chain's ad-marker check failed once (no `CUE-IN` on the return); the log was not kept | P3 | Integration | Unverified | n/a |
 | R37 | - | Tests | ffmpeg's DASH demuxer on a live manifest ran far past the requested length | P3 | Upstream | Unverified | n/a |
 | R38 | - | Docs | `AGENTS.md` still says a flow registry is not built (the owner's file, not edited) | P3 | Integration | Reproduced | n/a |
-| R39 | - | Strom | One black picture (40 ms) at each cut back to camera A, with the CPU compositor (1 run of 3; none with the GPU compositor in 3 runs) | P3 | Integration | Reproduced once | n/a |
+| R39 | - | Strom | One black picture (40 ms) at each cut back to camera A, with the CPU compositor (1 run of 4; none with the GPU compositor in 5 runs) | P3 | Integration | Reproduced once in 4 | n/a |
 | R40 | - | Strom, OpenLive | With audio-follows-video on, the sound switches 1.4 to 2.0 s after the picture on CUT and fade (0.5 to 1.1 s at a 1000 ms input delay); AFV also takes effect only at the first switch | P2 | Integration | Reproduced (3 runs, `openlive-chain.sh switch` with `AFV=1`); cause not found | n/a |
 | R41 | - | Nandi | An AAC block with `"encoder": "avenc_aac"` segfaults the engine at startup (encodebin reports a missing plugin); the same on the stock engine | P3 | Base | Reproduced (2026-12-01, stock and fixed) | no fix; `avenc_aac` is not usable from a channel's config |
 
