@@ -48,7 +48,7 @@ Ctrl-C stops the stack and removes its containers, volume and network. HLS and D
 ## Switching, measured with the same stack ([04](04-nandi-chain.md#cut-and-auto-over-mxl-2026-12-01))
 
 Through the controller (the calls Studio's buttons make): CUT, one-second fade and `SET_PVW` with `TAKE`, camera A to B and back. At
-720p25 with the GPU compositor, 5 of 5 runs were clean: cuts without a mixed picture, fades of about 0.8 s, no black or repeated picture. With
+720p25 with the GPU compositor, 3 of 3 runs were clean (and the pictures were clean in a fourth, with audio-follows-video on): cuts without a mixed picture, fades of about 0.8 s, no black or repeated picture. With
 the CPU compositor 9 of 10 were clean and one had a single black picture at each cut back to camera A.
 
 ## What to leave alone, or say plainly
