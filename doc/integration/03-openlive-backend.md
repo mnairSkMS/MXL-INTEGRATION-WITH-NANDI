@@ -70,7 +70,7 @@ These were one-off probes and are not in the script.
 
 ## Open
 
-- Switching (CUT, fade, SET_PVW with TAKE) over MXL was run on 2026-12-01 with `openlive-chain.sh switch` ([04](04-nandi-chain.md)): clean with the GPU compositor, one run of four with a black picture at the cuts back to camera A with the CPU compositor. With audio-follows-video on, the sound switches 1.4 to 2.0 s after the picture (500 ms input delay).
+- Switching (CUT, fade, SET_PVW with TAKE) over MXL was run on 2026-12-01 with `openlive-chain.sh switch` ([04](04-nandi-chain.md)): clean with the GPU compositor, one run of ten with a black picture at the cuts back to camera A with the CPU compositor. With audio-follows-video on, the sound switches 1.4 to 2.0 s after the picture (500 ms input delay).
 - Not checked: more than two cameras, audio other than stereo, and audio against video timing.
 - OpenLive takes no action when a source's writer stops, and `healthy` does not show a stalled writer. No failure policy is decided.
 - Next: step 4, the OpenLive Studio side.

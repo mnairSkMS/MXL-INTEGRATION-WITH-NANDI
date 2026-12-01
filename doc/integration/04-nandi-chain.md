@@ -158,8 +158,8 @@ while the mixer's flow and the SRT output are captured. Camera A is red with a m
 reads which camera each picture shows: it wants 3 cuts and 3 fades, no black picture, and camera A's box one step a picture. At 720p25 with
 the GPU compositor, 3 of 3 runs were clean (2 on the installed engine, 1 on the AAC build): a cut shows no mixed picture, a fade shows 19
 mixed pictures in the flow (the blend is eased; 14 to 16 survive H.264 in the SRT output), and every command was accepted and executed. With
-the CPU compositor, 3 of 4 runs were clean; one had one black picture (40 ms) at each of its two cuts back to camera A, in the flow and
-in the SRT output (the cut to camera B was clean). Cause not known; four runs are too few to say how often. Strom used about 180 % CPU
+the CPU compositor, 9 of 10 runs were clean (6 of them in a row on the installed engine); one had one black picture (40 ms) at each of its two cuts back to camera A, in the flow and
+in the SRT output (the cut to camera B was clean). Cause not known; it happened once in ten runs. Strom used about 180 % CPU
 with the GPU compositor and 490 to 560 % without. **Sound:** audio-follows-video is an operator's switch per input (`AFV_SET`); without it both cameras' tones stay at full level whichever
 camera is on air, and nothing changes at a cut. With it (`AFV=1`), the sound does switch, but late: 1.4 to 2.0 s after the picture at the
 default input delay of 500 ms (6 of 6 switches, cuts and fades alike), 0.5 to 1.1 s at 1000 ms; the ramp is 300 ms up and 50 ms down, so the
