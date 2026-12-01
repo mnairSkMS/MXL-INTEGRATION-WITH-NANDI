@@ -6,6 +6,8 @@ chain_check.py sound <file>            level of camera A's tone (left) and camer
 chain_check.py lipsync <file>          white flash against beep, picture minus sound
 chain_check.py flowsync <log>          the same read straight from a pair of MXL flows (gst-launch -m output)
 chain_check.py flow <file|->           the box in pictures read straight from an MXL flow (raw 320x180 RGB)
+chain_check.py switch <file> [cuts fades]  cuts and fades between camera A (red) and camera B (blue) in the programme's pictures
+chain_check.py tones <file>            camera A's tone (left) and camera B's (right), level per second, from a capture
 Prints one line; exit status 1 when it is not what the cameras send.
 """
 import array
@@ -157,6 +159,79 @@ def sound(path):
     sys.exit(1 if bad else 0)
 
 
+def label(frame):
+    """A picture of the programme as which camera it shows: A (red), B (blue), M (a mix of them), K (black)."""
+    r, _, b = mean_rgb(frame)
+    if r + b < 60:
+        return "K"
+    p = b / (r + b)
+    return "A" if p < 0.01 else "B" if p > 0.99 else "M"
+
+
+def switch(path, want_cuts=0, want_fades=0):
+    """The programme's pictures (raw 320x180 RGB, as `flow` reads them, or a captured file) while the controller sends CUT and AUTO.
+    A cut shows at most one mixed picture; a fade of one second runs along an eased curve and shows 14 to 30 mixed pictures (a coded output loses the ends) (the first and last few are too close to either camera to tell apart); no picture is black; and while camera A
+    is on air its box moves one step a picture, so a repeated or skipped picture is seen."""
+    n = W * H * 3
+    labels, positions = [], []
+    if path.endswith(".rgb"):
+        with open(path, "rb") as f:
+            pics = []
+            while len(pic := f.read(n)) == n:
+                pics.append(pic)
+    else:
+        pics, _ = frames(path)
+    for pic in pics:
+        labels.append(label(pic))
+        positions.append(box_position(pic))
+    if not labels:
+        sys.exit("no pictures read")
+    runs = []  # (label, first picture, length)
+    for i, l in enumerate(labels):
+        if runs and runs[-1][0] == l:
+            runs[-1][2] += 1
+        else:
+            runs.append([l, i, 1])
+    steady = [r for r in runs if r[0] in "AB"]
+    cuts, fades, bad = [], [], []
+    for a, b in zip(steady, steady[1:]):
+        if a[0] == b[0]:
+            continue
+        between = b[1] - (a[1] + a[2])
+        mixed = sum(r[2] for r in runs if r[0] == "M" and a[1] + a[2] <= r[1] < b[1])
+        (cuts if between <= 1 else fades).append(between)
+        if between > 1 and not 14 <= mixed <= 30:
+            bad.append(f"fade of {mixed} mixed pictures at picture {a[1] + a[2]}")
+        if between <= 1 and mixed > 1:
+            bad.append(f"cut with {mixed} mixed pictures at picture {a[1] + a[2]}")
+    black = labels.count("K")
+    repeated = skipped = 0
+    for r in runs:
+        if r[0] == "A" and r[2] > 1:
+            _, text = box_steps(positions[r[1]:r[1] + r[2]])
+            m = re.search(r"(\d+) repeated, (\d+) skipped", text)
+            repeated, skipped = repeated + int(m[1]), skipped + int(m[2])
+    shown = " ".join(f"{r[0]}{r[2]}" for r in runs)
+    print(f"{len(labels)} pictures; {len(cuts)} cuts, {len(fades)} fades (mixed pictures each: {fades}); {black} black; "
+          f"camera A's box {repeated} repeated, {skipped} skipped" + (f"; {'; '.join(bad)}" if bad else "") + f"; runs: {shown}")
+    want_cuts, want_fades = int(want_cuts), int(want_fades)
+    counted = (len(cuts) == want_cuts and len(fades) == want_fades) if want_cuts or want_fades else bool(cuts and fades)
+    sys.exit(0 if counted and not bad and not black and not repeated and not skipped else 1)
+
+
+def tones(path):
+    """Level of camera A's tone (left, 440 Hz) and camera B's (right, 1 kHz) in each second, as the capture holds them."""
+    left, right = samples(path)
+    rows = []
+    for sec in range(len(left) // 48000):
+        part = []
+        for x in (left, right):
+            seg = x[sec * 48000:(sec + 1) * 48000]
+            part.append(10 * math.log10(max(sum(s * s for s in seg) / len(seg), 1e-12)) + 3.01)
+        rows.append(f"{part[0]:.0f}/{part[1]:.0f}")
+    print("left/right dB per second: " + " ".join(rows))
+
+
 def lipsync(path):
     v, a = probe(path, "v:0"), probe(path, "a:0")
     num, den = map(int, v["r_frame_rate"].split("/"))
@@ -179,4 +254,4 @@ def lipsync(path):
     report(flashes, beeps)
 
 
-{"picture": picture, "sound": sound, "lipsync": lipsync, "flowsync": flowsync, "flow": flow}[sys.argv[1]](sys.argv[2])
+{"picture": picture, "sound": sound, "lipsync": lipsync, "flowsync": flowsync, "flow": flow, "switch": switch, "tones": tones}[sys.argv[1]](sys.argv[2], *sys.argv[3:])

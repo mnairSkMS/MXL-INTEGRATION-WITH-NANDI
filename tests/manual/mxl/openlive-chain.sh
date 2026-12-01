@@ -4,8 +4,10 @@
 # a Nandi programme channel (MXL input) -> HLS (two renditions), DASH and SRT. Needs Docker, python3, curl, couchdb:3,
 # the Nandi test image, the Strom MXL image, an OpenLive image (docker/openlive-mxl/build.sh) and the test licence.
 #
-#   tests/manual/mxl/openlive-chain.sh [run|sync|flows|cues]
+#   tests/manual/mxl/openlive-chain.sh [run|sync|flows|cues|switch]
 #       env: SIZE (1280x720), CAM_DELAY_MS (the delay of Strom's MXL inputs, 500), STROM_GPU=1,
+#            ENGINE_BUILD=<dir> runs Nandi's engine from a scratch build (docker/build-engine-scratch.sh) instead of the
+#            Nandi image's, in all three Nandi containers,
 #            KEEP=1 keeps the captures and logs, and the images as for openlive-flow.sh
 #
 # run: every output carries camera A's picture, picture for picture, and both cameras' sound; ad markers made in the
@@ -17,10 +19,19 @@
 # mixer's flow, and camera A passed through Strom without the mixer (MXL Input -> MXL Output), once per delay in
 # PASS_DELAYS ("500 480"). The pictures are counted as they are read, so the reading can be long.
 # cues: only the ad markers, ROUNDS (25) times over in one programme channel.
+# switch: what an operator's screen does: CUT, TRANSITION (fade, one second) and SET_PVW with TAKE, sent over the
+# controller's WebSocket while the programme's pictures (camera A red, camera B blue) and sound are captured.
 
 [ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (CLAUDE.md)
 MODE="${1:-run}"
 NANDI="${NANDI_IMAGE:-utpl/transcoder-test:mxl}"
+ENGINE_MOUNT=() ENGINE_BIN=/opt/utpl/bin/transcoder
+if [ -n "${ENGINE_BUILD:-}" ]; then
+    [ -d "$ENGINE_BUILD" ] || { echo "ENGINE_BUILD $ENGINE_BUILD is not a directory" >&2; exit 1; }
+    ENGINE_MOUNT=(-v "$(realpath "$ENGINE_BUILD"):/engine:ro") ENGINE_BIN=/engine/app/transcoder
+fi
+# in the container: the libraries of a scratch build are found beside it, as in tests/framework/mxl.sh
+ENGINE_LIBS='$(find /engine -name "lib*.so" -printf "%h\n" 2> /dev/null | sort -u | tr "\n" ":")'
 STROM="${STROM_IMAGE:-strom-mxl:0df2e4b-mxlblocks-mxl1.1.0}"
 OPENLIVE="${OPENLIVE_IMAGE:-open-live:31fe60c-mxl}"
 COUCH="${COUCHDB_IMAGE:-couchdb:3}"
@@ -102,11 +113,13 @@ camera() {  # camera <a|b>
     local video audio name="cam-$1-$$"
     if [ "$1" = a ]; then video=$VIDEO_A audio=$AUDIO_A; else video=$VIDEO_B audio=$AUDIO_B; fi
     docker run -d --name "$name" --user 1000:1000 --memory=1g --memory-swap=1g -v "$VOL:/run/mxl" -v "$OUT:/work:ro" \
-        -v "$LICENCE:/lic/offline.lic:ro" -e VIDEO="$video" -e AUDIO="$audio" -e CFG="/work/cam-$1.json" --entrypoint bash "$NANDI" -c '
+        -v "$LICENCE:/lic/offline.lic:ro" "${ENGINE_MOUNT[@]}" -e ENGINE_BIN="$ENGINE_BIN" -e VIDEO="$video" -e AUDIO="$audio" \
+        -e CFG="/work/cam-$1.json" --entrypoint bash "$NANDI" -c '
         ffmpeg -nostdin -v error -re -f lavfi -i "$VIDEO" -re -f lavfi -i "$AUDIO" -c:v libx264 -preset veryfast -tune zerolatency \
             -g 25 -b:v 3M -pix_fmt yuv420p -c:a aac -b:a 256k -f mpegts "udp://127.0.0.1:2222?pkt_size=1316" &
         mkdir -p /tmp/db && : > /tmp/db/e.sqlite
-        exec /opt/utpl/bin/transcoder -c "$CFG" -l /lic/offline.lic -b /tmp/db/e.sqlite' > /dev/null || exit 1
+        [ -d /engine ] && export LD_LIBRARY_PATH='"$ENGINE_LIBS"'
+        exec $ENGINE_BIN -c "$CFG" -l /lic/offline.lic -b /tmp/db/e.sqlite' > /dev/null || exit 1
     CONTAINERS+=("$name")
 }
 camera_config cam-a $CAM_A $AUD_A
@@ -140,9 +153,10 @@ cat > "$OUT/programme.json" <<JSON
 JSON
 programme() {
     docker run -d --name "programme-$$" --user 1000:1000 --memory=2g --memory-swap=2g -v "$VOL:/run/mxl" -v "$OUT:/work:ro" \
-        -v "$OUT/pgm:/runtime" -v "$LICENCE:/lic/offline.lic:ro" --entrypoint bash "$NANDI" -c '
+        -v "$OUT/pgm:/runtime" -v "$LICENCE:/lic/offline.lic:ro" "${ENGINE_MOUNT[@]}" -e ENGINE_BIN="$ENGINE_BIN" --entrypoint bash "$NANDI" -c '
         mkdir -p /runtime/hls /runtime/dash && : > /runtime/events.sqlite
-        /opt/utpl/bin/transcoder -c /work/programme.json -l /lic/offline.lic -b /runtime/events.sqlite > /runtime/engine.log 2>&1 &
+        [ -d /engine ] && export LD_LIBRARY_PATH='"$ENGINE_LIBS"'
+        $ENGINE_BIN -c /work/programme.json -l /lic/offline.lic -b /runtime/events.sqlite > /runtime/engine.log 2>&1 &
         engine=$!
         sqlite3 /runtime/events.sqlite < /work/db.sql
         wait $engine' > /dev/null || exit 1
@@ -357,6 +371,48 @@ if [ "$MODE" = sync ]; then
     judge "camera A's flows" flowsync camera.log
     judge "the mixer's flows" flowsync mixer.log
     judge "two engines and the mixer, SRT output" lipsync sync.ts
+    exit $RC
+fi
+
+# What an operator's screen sends over the controller's WebSocket (node 22's own client, run in the OpenLive container).
+controller() {  # controller <json list of [milliseconds after the connection, message]>; the log is $OUT/controller.log
+    docker exec -i -e PROD="$PROD" -e SEQ="$1" "openlive-$$" node - > "$OUT/controller.log" 2>&1 <<'JS'
+const seq = JSON.parse(process.env.SEQ);
+const ws = new WebSocket(`ws://127.0.0.1:3000/ws/productions/${process.env.PROD}/controller`);
+const t0 = Date.now();
+const log = (s) => console.log(`${((Date.now() - t0) / 1000).toFixed(2)} ${s}`);
+let started = false;
+ws.onmessage = (e) => {
+  const m = JSON.parse(e.data);
+  if (m.type === 'SNAPSHOT_END' && !started) {
+    started = true;
+    log('connected');
+    for (const [after, msg] of seq) setTimeout(() => { log(`send ${msg.type} ${msg.mixerInput || ''} ${msg.transitionType || ''}`); ws.send(JSON.stringify(msg)); }, after);
+    setTimeout(() => { ws.close(); process.exit(0); }, Math.max(...seq.map((s) => s[0])) + 3000);
+  } else if (['ACK', 'SWITCH_REJECTED', 'ERROR'].includes(m.type)) log(`${m.type} ${JSON.stringify(m).slice(0, 200)}`);
+};
+ws.onerror = (e) => { log(`error ${e.message || ''}`); process.exit(2); };
+setTimeout(() => { log('no snapshot'); process.exit(3); }, 60000);
+JS
+}
+if [ "$MODE" = switch ]; then
+    msg_cut()  { echo "[$1,{\"type\":\"CUT\",\"mixerInput\":\"$2\",\"cmdId\":\"c$1\"}]"; }
+    msg_fade() { echo "[$1,{\"type\":\"TRANSITION\",\"mixerInput\":\"$2\",\"transitionType\":\"fade\",\"durationMs\":1000,\"cmdId\":\"t$1\"}]"; }
+    SEQ="[$(msg_cut 4000 video_in_1),$(msg_cut 9000 video_in_0),$(msg_fade 14000 video_in_1),$(msg_fade 19000 video_in_0),
+        [24000,{\"type\":\"SET_PVW\",\"mixerInput\":\"video_in_1\",\"cmdId\":\"p24\"}],
+        [25000,{\"type\":\"TAKE\",\"transitionType\":\"fade\",\"durationMs\":1000,\"cmdId\":\"k25\"}],$(msg_cut 30000 video_in_0)]"
+    stats
+    capture_flow switch 40 $PGM &
+    p1=$!
+    capture switchsrt 40 "$SRT_URL" &
+    p2=$!
+    sleep 3
+    controller "$SEQ"
+    wait $p1 $p2
+    sed "s/^/note: controller: /" "$OUT/controller.log"
+    judge "the programme's flow under CUT and AUTO" "switch" "switch.rgb 3 3"
+    in_pgm "timeout 60 python3 -I /work/chain_check.py tones /runtime/switchsrt.ts" 2>&1 | sed 's/^/note: SRT output, /'
+    judge "the SRT output through the switches" switch "switchsrt.ts 3 3"
     exit $RC
 fi
 

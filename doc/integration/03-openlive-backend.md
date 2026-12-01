@@ -70,7 +70,7 @@ These were one-off probes and are not in the script.
 
 ## Open
 
-- Switching (CUT, AUTO) over MXL has not been run: the check sees only the first source on programme. That is step 7.
+- Switching (CUT, fade, SET_PVW with TAKE) over MXL was run on 2026-12-01 with `openlive-chain.sh switch` ([04](04-nandi-chain.md)): clean with the GPU compositor, one run of three with a black picture at the cuts back to camera A with the CPU compositor. The sound does not follow the picture.
 - Not checked: more than two cameras, audio other than stereo, and audio against video timing.
 - OpenLive takes no action when a source's writer stops, and `healthy` does not show a stalled writer. No failure policy is decided.
 - Next: step 4, the OpenLive Studio side.

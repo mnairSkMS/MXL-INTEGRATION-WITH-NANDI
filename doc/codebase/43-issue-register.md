@@ -56,6 +56,8 @@ State as of 2026-12-01. Versions: Nandi engine 1.1.0-beta.2-skandha.3 (GStreamer
 | R36 | - | Chain | The chain's ad-marker check failed once (no `CUE-IN` on the return); the log was not kept | P3 | Integration | Unverified | n/a |
 | R37 | - | Tests | ffmpeg's DASH demuxer on a live manifest ran far past the requested length | P3 | Upstream | Unverified | n/a |
 | R38 | - | Docs | `AGENTS.md` still says a flow registry is not built (the owner's file, not edited) | P3 | Integration | Reproduced | n/a |
+| R39 | - | Strom | One black picture (40 ms) at each cut back to camera A, with the CPU compositor (1 run of 3; none with the GPU compositor in 3 runs) | P3 | Integration | Reproduced once | n/a |
+| R40 | - | Strom, OpenLive | Sound does not follow the picture on CUT or fade: both cameras' tones stay at full level whichever is on air (audio mix settings untouched) | P3 | Integration | Reproduced | n/a |
 
 **Out of scope (owner):** MXL Fabrics (step 6, skipped 2026-11-24), multi-audio output (WP6, dropped 2026-11-26), NMOS registry, mixer-aware SCTE-35 routing (a feature that needs approval).
 
@@ -78,4 +80,4 @@ State as of 2026-12-01. Versions: Nandi engine 1.1.0-beta.2-skandha.3 (GStreamer
 | R17 | The mixer does not carry SCTE-35 | Camera SCTE-35 into the chain | Say so in config validation, documentation and warnings; no advertisement policy | Owner, for any routing |
 | R34 | Not known; the reason for the alone-run failures was not captured | Alone with the stand-in video, 6 runs on each engine, 1 pass on each ([23](23-testing-and-validation.md)); the full run showed 2 of 3 events | Keep the run's output on failure, then find which event is missing and why | none |
 
-Rows not in this table (R06 to R08, R10, R12, R14, R18 to R33, R35 to R38) have their cause and evidence in the row of page [27](27-known-gaps-contradictions-and-remediation.md) they come from; the details above are added when work on the item starts.
+Rows not in this table (R06 to R08, R10, R12, R14, R18 to R33, R35 to R40) have their cause and evidence in the row of page [27](27-known-gaps-contradictions-and-remediation.md) they come from; the details above are added when work on the item starts.

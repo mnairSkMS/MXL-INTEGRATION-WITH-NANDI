@@ -19,7 +19,7 @@ source -> Nandi camera B (mxlTap) -> MXL -+
 
 ## The check
 
-[tests/manual/mxl/openlive-chain.sh](../../tests/manual/mxl/openlive-chain.sh) `[run|sync|flows|cues]`, media checks in
+[tests/manual/mxl/openlive-chain.sh](../../tests/manual/mxl/openlive-chain.sh) `[run|sync|flows|cues|switch]`, media checks in
 [chain_check.py](../../tests/manual/mxl/chain_check.py) and [mxl_writes.py](../../tests/manual/mxl/mxl_writes.py) (which slots each
 writer fills, and how late). `flows` and `cues` repeat one part for longer. The OpenLive stack is shared with `openlive-flow.sh`
 ([openlive-lib.sh](../../tests/manual/mxl/openlive-lib.sh)).
@@ -134,6 +134,20 @@ The two block faults fixed on 2026-11-27 are not the cause: the stutter happens 
   timeline), and a blanket refusal would also stop the programme channel's own cues, so **no refusal was added to the engine**.
 - OpenLive refuses a source that names a data flow. The engine does not warn that an MXL input without a data flow brings no cues.
 
+## CUT and AUTO over MXL (2026-12-01)
+
+`openlive-chain.sh switch` connects to the production's controller WebSocket from inside the OpenLive
+container and sends CUT to camera B, CUT back, a one-second fade (`TRANSITION`) to B and back, `SET_PVW` with `TAKE` (fade) to B, and CUT to A,
+while the mixer's flow and the SRT output are captured. Camera A is red with a moving box and camera B is blue, so `chain_check.py switch`
+reads which camera each picture shows: it wants 3 cuts and 3 fades, no black picture, and camera A's box one step a picture. At 720p25 with
+the GPU compositor, 3 of 3 runs were clean (2 on the installed engine, 1 on the AAC build): a cut shows no mixed picture, a fade shows 19
+mixed pictures in the flow (the blend is eased; 14 to 16 survive H.264 in the SRT output), and every command was accepted and executed. With
+the CPU compositor, 2 of 3 runs were clean; the third had one black picture (40 ms) at each of its two cuts back to camera A, in the flow and
+in the SRT output (the cut to camera B was clean). Cause not known; three runs are too few to say how often. Strom used about 180 % CPU
+with the GPU compositor and 490 to 560 % without. **The sound does not follow the picture:** both cameras' tones stay at full level whichever
+camera is on air (OpenLive's audio mix settings were not touched). The test drives the controller directly, not the Studio's screen. Not
+checked: 1080p, more than two cameras, FTB, graphics.
+
 ## Found: OpenLive switches off an unattended production
 
 OpenLive deactivates a production that has had no connected client for `IDLE_TIMEOUT_SEC` seconds, 300 by default. A production started
@@ -154,7 +168,7 @@ through the API alone stops after five minutes. The test stack sets 3600; a depl
 - DASH is checked by joining the engine's segments and by comparing their numbers with the manifest's clock. `ffmpeg`'s DASH demuxer,
   reading the live manifest from disk, ran far past the requested 20 s (164 MB); whether the demuxer or the manifest is at fault is not
   known. No DASH player has been tried.
-- Not checked: switching (CUT, AUTO), runs longer than a few minutes, 29.97 and 50 pictures per second, more than two cameras, the CPU
-  compositor with Nandi cameras, and the encoder worker as the programme encoder.
+- Not checked: runs longer than a few minutes, 29.97 and 50 pictures per second, 1080p switching, more than two cameras, the CPU
+  compositor with Nandi cameras beyond the three switching runs below, and the encoder worker as the programme encoder.
 - Strom logs `Using software fallback encoder: x264enc` at activation, with `--gpus all`. Not looked into.
 - Next: step 6 (deployment). Step 4 (Studio) is done: [05](05-studio.md).
