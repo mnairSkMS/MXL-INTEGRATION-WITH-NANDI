@@ -53,8 +53,9 @@ the CPU compositor 9 of 10 were clean and one had a single black picture at each
 
 ## What to leave alone, or say plainly
 
-- **Audio follows video is late.** With it switched on in Studio the sound changes camera 1.4 to 2 s after the picture (register R40). Without
-  it both cameras' tones stay on all the time. For a demo, leave it off, or cut while the sound does not matter.
+- **Audio follows video** was measured through the controller (the messages Studio's buttons send), not through Studio's own button, in one
+  run: the sound follows the picture 150 ms after a cut and 250 to 410 ms ahead of the middle of a one-second fade. Without it both cameras'
+  tones stay on all the time. (A note of 2026-12-01 saying the sound was 1.4 to 2 s late was a fault in the check, register R40.)
 - **Do not claim** that MXL is cheaper than plain Nandi (no fair comparison has been made), that SCTE-35 from a camera passes the mixer (it
   does not), or that the lip-sync is exact: through the whole chain the sound is about 29 ms late at the median and within 80 ms in 15 of 15
   cold starts with the AAC fix, 60 ms and 11 of 15 without it. The installed images do not have the fix until they are rebuilt.

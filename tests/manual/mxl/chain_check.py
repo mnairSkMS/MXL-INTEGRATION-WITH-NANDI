@@ -278,7 +278,14 @@ def followlag(path):
             elif last is not None and mid_start is None:
                 mid_start = i
         return out
-    p, a = changes(labs, 40, "?"), changes(audio, 40, "x")
+    # the decoded streams do not start together: an SRT capture joins mid-GOP, so the first picture can come well after the first
+    # sound; put both on the file's own time axis
+    first = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1", "-show_entries",
+                            "frame=pts_time", "-of", "csv=p=0", path], capture_output=True, text=True).stdout.split()
+    v0 = float(first[0].strip(",")) * 1000 if first else 0.0
+    a0 = float(probe(path, "a:0")["start_time"]) * 1000
+    p = [(t + v0, k) for t, k in changes(labs, 40, "?")]
+    a = [(t + a0, k) for t, k in changes(audio, 40, "x")]
     if not p or not a:
         sys.exit(f"{len(p)} picture changes, {len(a)} sound changes")
     pairs, used = [], set()

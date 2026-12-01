@@ -7,7 +7,7 @@
 #   tests/manual/mxl/openlive-chain.sh [run|sync|flows|cues|switch]
 #       env: SIZE (1280x720), CAM_DELAY_MS (the delay of Strom's MXL inputs, 500), STROM_GPU=1,
 #            AFV=1 (switch only) sends AFV_SET for both inputs first, as an operator's screen does, and measures how late the
-#            sound follows the picture (it fails today: 0.5 to 2 s, register R40),
+#            sound follows the picture (150 ms after a cut, 250 to 410 ms before the middle of a fade; R40 was a fault in the check),
 #            ENGINE_BUILD=<dir> runs Nandi's engine from a scratch build (docker/build-engine-scratch.sh) instead of the
 #            Nandi image's, in all three Nandi containers,
 #            KEEP=1 keeps the captures and logs, and the images as for openlive-flow.sh

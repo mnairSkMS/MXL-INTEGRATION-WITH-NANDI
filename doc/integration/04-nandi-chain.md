@@ -161,15 +161,17 @@ mixed pictures in the flow (the blend is eased; 14 to 16 survive H.264 in the SR
 the CPU compositor, 9 of 10 runs were clean (6 of them in a row on the installed engine); one had one black picture (40 ms) at each of its two cuts back to camera A, in the flow and
 in the SRT output (the cut to camera B was clean). Cause not known; it happened once in ten runs. Strom used about 180 % CPU
 with the GPU compositor and 490 to 560 % without. **Sound:** audio-follows-video is an operator's switch per input (`AFV_SET`); without it both cameras' tones stay at full level whichever
-camera is on air, and nothing changes at a cut. With it (`AFV=1`), the sound does switch, but late: 1.4 to 2.0 s after the picture at the
-default input delay of 500 ms (6 of 6 switches, cuts and fades alike), 0.5 to 1.1 s at 1000 ms; the ramp is 300 ms up and 50 ms down, so the
-ramp is not the reason. **Where the lag is not** (2026-12-01, demo stack, GPU compositor, the `volume` element of each channel's send to the main bus read from the
-host every 20 ms while the controller sent commands): the command reaches Strom at once (ACK `accepted` within 3 ms) and the channel's volume
-starts to change 75 ms after a CUT is sent; it is down in 50 to 100 ms and up again in 300 ms, as set. `AFV_SET` acts at once too: enabling
-it on the input that is not on air took that channel's volume to 0 within 60 ms. (An earlier note here, "AFV takes effect only at the first
-switch", was this same lag read on the output: the sound followed `AFV_SET` and the CUTs alike, about 2 s late.) So the delay is in the
-audio between that `volume` element and the output. What is known there: a `queue` of 200 ms (full, capped by 200 buffers) and the mixer's
-100 ms latency, about 0.3 s, which does not account for 1.4 to 2.0 s. The cause was not found. With a
+camera is on air, and nothing changes at a cut. With it (`AFV=1`) the sound follows the picture. Read in the SRT output by each stream's own presentation time (`followlag`), the sound
+changes 150 to 170 ms after the picture at a cut (the ramp is 300 ms up and 50 ms down) and 250 to 410 ms before the middle of a one-second
+fade (the audio ramp starts with the command, the picture blends over the second); 6 of 6 switches, one run, GPU compositor. Read in the
+mixer's own programme flow (picture and sound captured together from the MXL flows on the demo stack, 4 cuts), the sound changes 40 to
+200 ms after the picture. The controller reaches the mixer at once: ACK `accepted` within 3 ms, the channel's `volume` starts to change
+75 ms after a CUT is sent, is down in 50 to 100 ms and up in 300 ms, and `AFV_SET` acts at once (enabling it on the input that is not on air
+took that channel's volume to 0 within 60 ms). **Correction (2026-12-01):** an earlier version of this page and register row R40 said the sound
+switched 1.4 to 2.0 s late (0.5 to 1.1 s at a 1000 ms delay) and that AFV took effect only at the first switch. That was `followlag`
+counting the picture and the sound each from its first decoded frame or sample and ignoring their start times; an SRT capture joins mid-GOP,
+so the first picture can start 1.4 s or more after the first sound, and every lag in a run carried the same offset. It was fixed to use the
+start times and the run was repeated. With a
 delay of 100 ms camera A's sound was missing altogether and the rest broke up (the delay is too short for the flows, as for pictures).
  The test drives the controller directly, not the Studio's screen. Not
 checked: 1080p, more than two cameras, FTB, graphics.
