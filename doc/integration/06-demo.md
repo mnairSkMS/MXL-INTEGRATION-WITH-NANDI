@@ -46,14 +46,22 @@ Ctrl-C stops the stack and removes its containers, volume and network. HLS and D
   AAC 48 kHz stereo (a first decode error on joining mid-stream, `non-existing PPS`, as with any SRT join before a keyframe).
 - A frame from HLS showed camera A's test pattern with its clock running.
 
-## Rehearsals of 30 minutes (cold start, 720p25, installed images)
+## Rehearsals of 30 minutes (cold start, 720p25)
 
 Each from a cold start with `PRECREATE=1`: the production activated, audio-follows-video was switched on for both inputs, and one
 controller connection sent a CUT or a one-second fade every 20 s for 30 minutes.
 
-### CPU compositor, the demo's choice (2026-12-02)
+### CPU compositor on the rebuilt images (2026-12-02)
 
-`DUR=1800 tests/manual/mxl/rehearse.sh` passed: 89 switches, 89 executed, none rejected. In 29 probes a minute apart both HLS renditions
+`DUR=1800 tests/manual/mxl/rehearse.sh` on the images rebuilt with the AAC fix passed: 89 switches, 89 executed, none rejected; both HLS
+renditions rose by 30 to 32 segments a minute in 29 probes and DASH answered 200; 7 of 7 containers were up at the end; SRT showed video in
+5 of 5 joins. CPU in the probes: Strom 308 to 641 %, the programme channel 134 to 371 %, camera A 103 to 153 %, camera B 64 to 90 %; the
+whole stack 7 to 12 cores. Memory: Strom 373 to 408 MiB, the programme channel 274 to 319 MiB, the camera channels flat at about 171 and
+182 MiB.
+
+### CPU compositor, before the rebuild (2026-12-02)
+
+The CPU compositor is the demo's choice. `DUR=1800 tests/manual/mxl/rehearse.sh` passed: 89 switches, 89 executed, none rejected. In 29 probes a minute apart both HLS renditions
 rose by 31 to 32 segments a minute (2 s segments) and DASH answered 200; 7 of 7 containers were up at the end; SRT showed video in 5 of 5
 joins; the stack removed its containers and network when stopped. CPU in the probes, where 100 % is one of the 28 cores: Strom 259 to
 603 %, the programme channel 81 to 304 %, camera A 95 to 137 %, camera B 37 to 74 %; the whole stack at most about 10 cores. Memory: Strom
@@ -70,7 +78,7 @@ join of the SRT output shows decode errors (`non-existing PPS`) until the next k
 `ffprobe` joins after the run, one did not find the video stream in its probe time (the other 20 did), so a player may show nothing for
 a moment after connecting.
 
-Neither rehearsal measured the pictures and sound during the run (black, repeated or skipped pictures), anything beyond 30 minutes (no
+None of the rehearsals measured the pictures and sound during the run (black, repeated or skipped pictures), anything beyond 30 minutes (no
 soak), or Studio's own screen. `tests/manual/mxl/rehearse.sh` runs a rehearsal and prints the verdict (`STROM_GPU=1` for the GPU).
 
 ## Driven from Studio in a browser (2026-12-02, CPU compositor, installed images)
@@ -95,8 +103,19 @@ soak), or Studio's own screen. `tests/manual/mxl/rehearse.sh` runs a rehearsal a
   rehearsal, without a re-activation, it held about 430 MiB. The cause was not traced (R42).
 - The previews' ICE setup names a public STUN server; its request timed out twice in this run and the previews connected all the same.
 
-Not covered: making the sources, output and production by hand in Studio (done on 2026-11-30 against another stack, [05](05-studio.md)),
-Studio on another machine, a second operator, the phone layout.
+### Everything made by hand, on the rebuilt images (2026-12-02)
+
+`demo-stack.sh` without `PRECREATE`, one run.
+
+- In Studio: two MXL sources (name, the two flow ids, delay 500), both listed `HEALTHY`; an MXL output, its flow ids typed; a production
+  with Cam A and Cam B as its two inputs and that output. The New Production form already stands at 1280x720 at 25.
+- **Activate** gave the Studio link after 1.3 s; the programme flow, HLS and SRT came up at 720p25.
+- **AFV** on for both cameras, then four **AUTO** fades and two **TAKE** cuts, recorded from the SRT output (2688 pictures, every step
+  40 ms): no black picture, and only the on-air camera's tone, with a dip of about 0.25 s at each switch.
+- The recording, trimmed to its first whole second and re-encoded to MP4 (107 s, 720p25, AAC stereo, no decode error), is the fallback video,
+  kept beside the repository: `../experiments/demo-fallback/nandi-mxl-demo-fallback-2026-12-02.mp4`.
+
+Not covered: Studio on another machine, a second operator, the phone layout.
 
 ## Switching, measured with the same stack ([04](04-nandi-chain.md#cut-and-auto-over-mxl-2026-12-01))
 
@@ -115,7 +134,8 @@ the CPU compositor 9 of 10 were clean and one had a single black picture at each
   has little free memory. Start the stack fresh before the demo.
 - **Do not claim** that MXL is cheaper than plain Nandi (no fair comparison has been made), that SCTE-35 from a camera passes the mixer (it
   does not), or that the lip-sync is exact: through the whole chain the sound is about 29 ms late at the median and within 80 ms in 15 of 15
-  cold starts with the AAC fix, 60 ms and 11 of 15 without it. The installed images do not have the fix until they are rebuilt.
+  cold starts with the AAC fix, 60 ms and 11 of 15 without it. `utpl/transcoder:mxl` and `utpl/transcoder-test:mxl` have the fix since
+  2026-12-02; the Nandi UI container does not.
 - **A failing MXL output stops the whole Strom programme** (R02). Do not pull one on screen. OpenLive refuses an activation that names a
   running camera's flow as an output.
 - **1080p25 repeats and skips pictures** in the mixer more than 720p25 does (R01). Keep the production at 1280x720 at 25.
@@ -125,10 +145,12 @@ the CPU compositor 9 of 10 were clean and one had a single black picture at each
 
 ## Before the day
 
-1. `DUR=1800 tests/manual/mxl/rehearse.sh` on the CPU compositor, on the host the demo will run on, with nothing else heavy running (passed
-   2026-12-02 on the installed images; to be repeated on the rebuilt ones).
-2. Rebuild the images with the AAC fix (planned 2026-12-04, with the owner's approval; not the UI container without a separate yes):
-   `utpl/transcoder:mxl` and `utpl/transcoder-test:mxl`.
-3. Run `tests/manual/mxl/openlive-chain.sh switch` and `... sync` once on the rebuilt images, and `demo-stack.sh` from a cold start, then
-   Studio against it, ending with a recording of the outputs as a fallback.
-4. On the day: start `demo-stack.sh` fresh.
+Done on 2026-12-02: `utpl/transcoder:mxl` and `utpl/transcoder-test:mxl` rebuilt with the AAC fix
+([23](../codebase/23-testing-and-validation.md)), the 30-minute rehearsal on them, a run from Studio with everything made by hand, and the
+fallback video. The images from before the rebuild are kept under the tag `mxl-before-aac-fix`; to go back, tag each of them `mxl` again.
+The Nandi UI container was not rebuilt.
+
+On the day:
+
+1. Start `demo-stack.sh` fresh, with nothing heavy running on the host.
+2. Have the fallback video ready.
