@@ -18,7 +18,7 @@
 # Nandi runs as uid 1000 (as in docker-compose.yml) and Strom as root (its image's default), so every exchange is also
 # between two users.
 
-[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (CLAUDE.md)
+[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (WORKING-RULES.md)
 NANDI="${1:-utpl/transcoder-test:mxl}"
 STROM="${2:-strom-mxl:0df2e4b-mxl1.1.0}"
 FLOW_V=5fbec3b1-1b0f-417d-9059-8b94a47197ed

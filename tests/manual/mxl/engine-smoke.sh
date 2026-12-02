@@ -7,7 +7,7 @@
 #
 #   tests/manual/mxl/engine-smoke.sh [image]       default image: utpl/transcoder-test:mxl
 
-[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (CLAUDE.md)
+[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (WORKING-RULES.md)
 IMAGE="${1:-utpl/transcoder-test:mxl}"
 ROOT=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )/../../.." &> /dev/null && pwd )
 WORK=$(mktemp -d)

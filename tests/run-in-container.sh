@@ -10,7 +10,7 @@
 #            DOCKER_ENV    extra container environment, e.g. "STARTS=30 TEST_DISABLE_CLEANUP=1"
 #            HEAVY_DRY_RUN=1 prints the docker command and runs nothing
 #
-# Run the one test that covers a change first, then its directory, then the wider suites (CLAUDE.md).
+# Run the one test that covers a change first, then its directory, then the wider suites (WORKING-RULES.md).
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/../docker/lib/heavy.sh"

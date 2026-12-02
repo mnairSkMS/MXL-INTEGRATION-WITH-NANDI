@@ -30,7 +30,7 @@
 # is that verify.sh then has no tag box to read and cannot tell programme from spot, and the resume
 # behaviour stops being visible on the picture.
 
-[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (CLAUDE.md)
+[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (WORKING-RULES.md)
 set -eu
 
 # /demo is this script's directory (read-only, in the repo); /demo-media is a scratch directory

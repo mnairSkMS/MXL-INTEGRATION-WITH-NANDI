@@ -1,4 +1,4 @@
-# Limits for heavy jobs (image builds, compiles, test suites), as one place to source. Operating rules: CLAUDE.md.
+# Limits for heavy jobs (image builds, compiles, test suites), as one place to source. Operating rules: WORKING-RULES.md.
 #
 #   . docker/lib/heavy.sh
 #   heavy_lock <what>             one heavy job at a time on this host: waits for the lock, holds it until the script ends

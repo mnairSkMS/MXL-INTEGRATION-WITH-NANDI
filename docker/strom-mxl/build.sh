@@ -14,7 +14,7 @@ set -euo pipefail
 STROM_REPO="${STROM_REPO:-https://github.com/Eyevinn/strom}"
 STROM_PIN="${STROM_PIN:-0df2e4b}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-. "$HERE/../lib/heavy.sh"   # capped builder, one heavy job at a time (CLAUDE.md)
+. "$HERE/../lib/heavy.sh"   # capped builder, one heavy job at a time (WORKING-RULES.md)
 ROOT="$(cd "$HERE/../.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/strom-build-XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT

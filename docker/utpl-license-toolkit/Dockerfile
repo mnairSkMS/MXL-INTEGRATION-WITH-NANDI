@@ -2,7 +2,7 @@ ARG BaseImageTag=latest
 
 FROM utpl/devel:${BaseImageTag} as transcoder-builder
 
-# Compiler parallelism is bounded (roughly 1 GB per compiler process); see CLAUDE.md. Raise with --build-arg BuildJobs=N.
+# Compiler parallelism is bounded (roughly 1 GB per compiler process); see WORKING-RULES.md. Raise with --build-arg BuildJobs=N.
 ARG BuildJobs=4
 
 # Copy sources

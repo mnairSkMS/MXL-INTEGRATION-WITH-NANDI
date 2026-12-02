@@ -13,7 +13,7 @@
 #   MXL_ENGINE_BUILD_DIR_HOST=/var/tmp/utpl-build-mxl/rwdi tests/manual/mxl/input-jitter.sh 60
 #       runs an engine built in a scratch directory instead of the one in the image
 
-[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (CLAUDE.md)
+[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (WORKING-RULES.md)
 if [ "$1" = "--inside" ]; then
     JITTER_SECONDS="${JITTER_SECONDS:-120}"
     . /tests/framework/mxl.sh

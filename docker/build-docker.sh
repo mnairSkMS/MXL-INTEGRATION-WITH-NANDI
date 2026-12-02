@@ -2,7 +2,7 @@
 
 # The images are built on the capped buildx builder (HEAVY_BUILDER, default strom-capped: 6 GiB, swap off) with four compiler
 # jobs, one heavy job at a time on the host. The builder cannot see the images built here, so each image's FROM images that
-# exist locally are handed over as named contexts (docker/lib/heavy.sh). See CLAUDE.md.
+# exist locally are handed over as named contexts (docker/lib/heavy.sh). See WORKING-RULES.md.
 #
 #   docker/build-docker.sh                      # tag latest
 #   BASE_IMAGE_TAG=mxl ENABLE_MXL=1 docker/build-docker.sh

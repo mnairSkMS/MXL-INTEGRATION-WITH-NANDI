@@ -14,7 +14,7 @@ containers of at most 6 GiB with swap off, with four compiler jobs. `docker/lib/
 `docker/build-engine-scratch.sh` (a scratch engine build), `tests/run-in-container.sh` (a suite), `docker/with-heavy-lock.sh` (any
 other command) and the scripts in `tests/manual/`. The capped builder cannot see images built on the host, so each local `FROM`
 image is exported and passed as a named build context. `BuildJobs`, `MXL_JOBS` and `CARGO_BUILD_JOBS` bound `make` and `cargo` in the
-Dockerfiles. Operating rules: [CLAUDE.md](../../CLAUDE.md). Added 2026-12-01; checked with dry runs, a lock test, the memory-flag
+Dockerfiles. Operating rules: [WORKING-RULES.md](../../WORKING-RULES.md). Added 2026-12-01; checked with dry runs, a lock test, the memory-flag
 rewriting and `docker buildx build --check` of the edited Dockerfiles, not with a build.
 
 ## Reproducible current-source build

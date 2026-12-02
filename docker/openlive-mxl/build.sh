@@ -12,7 +12,7 @@ set -euo pipefail
 OPENLIVE_REPO="${OPENLIVE_REPO:-https://github.com/Eyevinn/open-live}"
 OPENLIVE_PIN="${OPENLIVE_PIN:-31fe60c}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-. "$HERE/../lib/heavy.sh"   # capped builder, one heavy job at a time (CLAUDE.md)
+. "$HERE/../lib/heavy.sh"   # capped builder, one heavy job at a time (WORKING-RULES.md)
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/openlive-build-XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 

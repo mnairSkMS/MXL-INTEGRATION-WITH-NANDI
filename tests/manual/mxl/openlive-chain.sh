@@ -25,7 +25,7 @@
 # controller's WebSocket while the programme's pictures (camera A red, camera B blue) and sound are captured; with AFV
 # (audio follows video, an operator's switch per input) the sound must be the camera on air.
 
-[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (CLAUDE.md)
+[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (WORKING-RULES.md)
 MODE="${1:-run}"
 AFV="${AFV:-}"
 NANDI="${NANDI_IMAGE:-utpl/transcoder-test:mxl}"

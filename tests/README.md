@@ -5,7 +5,7 @@
   `docker run --rm --user $(id -u):$(id -g) --entrypoint bash -v $PWD/tests:/tests utpl/transcoder-test:<tag> -c 'cd /tests && bash run.sh mxl'`
 * Prefer `tests/run-in-container.sh [suite]`: the same run on a copy of the tree, as the invoking user, with the host's limits
   (one heavy job at a time, 6 GiB, swap off; `ENGINE_BUILD=<dir>` tests a scratch engine build, `HEAVY_DRY_RUN=1` prints the command).
-  The manual scripts in `tests/manual/` take the same lock and ceiling; the rules are in `CLAUDE.md`.
+  The manual scripts in `tests/manual/` take the same lock and ceiling; the rules are in `WORKING-RULES.md`.
 * `tests/tests/mxl/sdk` tests need only GStreamer and the MXL plugin (`tests/framework/mxl.sh`).
   They return `Skipped` if the image was built with `ENABLE_MXL=0`.
 * `tests/tests/mxl/tap` (14 tests of the input source tap, `inputs[n].mxlTap`), `tests/tests/mxl/programme`

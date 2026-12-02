@@ -15,7 +15,7 @@
 # and open http://localhost:5173/setup (`localhost`, not 127.0.0.1: OpenLive allows that origin only). The script prints the flow
 # ids to put into Studio's MXL sources and into the MXL output; the programme channel starts when the production is active.
 
-. "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh"   # memory ceiling for docker run (CLAUDE.md); a stack, not a job: no lock
+. "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh"   # memory ceiling for docker run (WORKING-RULES.md); a stack, not a job: no lock
 NANDI="${NANDI_IMAGE:-utpl/transcoder-test:mxl}"
 STROM="${STROM_IMAGE:-strom-mxl:0df2e4b-mxlblocks-mxl1.1.0}"
 OPENLIVE="${OPENLIVE_IMAGE:-open-live:31fe60c-mxl}"

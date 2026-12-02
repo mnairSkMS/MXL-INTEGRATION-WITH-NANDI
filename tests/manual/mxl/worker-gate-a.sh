@@ -8,7 +8,7 @@
 #
 #   tests/manual/mxl/worker-gate-a.sh [minutes] [workers 1|2] [cues] [output directory]      default: 60 1 20 (a new directory in /var/tmp)
 
-[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (CLAUDE.md)
+[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (WORKING-RULES.md)
 if [ "$1" = "--inside" ]; then
     MINUTES=$2; WORKERS=$3; CUES=$4
     . /tests/framework/mxl.sh

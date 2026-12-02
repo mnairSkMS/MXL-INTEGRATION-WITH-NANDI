@@ -16,7 +16,7 @@
 #      channel silent, then back), and Strom logs the loss and the return of both flows (MXL Input's watchdog);
 #   5. Strom's CPU while it runs (printed, not judged).
 
-[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (CLAUDE.md)
+[ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (WORKING-RULES.md)
 PATH_KIND="${1:-cpu}"
 PGM_INPUT="${2:-0}"
 NANDI="${NANDI_IMAGE:-utpl/transcoder-test:mxl}"

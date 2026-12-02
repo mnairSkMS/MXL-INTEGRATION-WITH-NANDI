@@ -57,7 +57,7 @@ RUN \
             debuild -us -uc -i -I && \
             mv ../*.deb /tmp/built/deb
 
-# Compiler parallelism is bounded: every cargo build below honours CARGO_BUILD_JOBS (see CLAUDE.md).
+# Compiler parallelism is bounded: every cargo build below honours CARGO_BUILD_JOBS (see WORKING-RULES.md).
 ARG BuildJobs=4
 ENV CARGO_BUILD_JOBS=${BuildJobs}
 
