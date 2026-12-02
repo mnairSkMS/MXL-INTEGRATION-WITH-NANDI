@@ -1,8 +1,8 @@
 # Showing the chain through OpenLive Studio
 
 How to run the whole chain on this host for a demo, what it shows, and what to leave alone. Written 2026-12-01 after a cold start of
-the stack from [demo-stack.sh](../../tests/manual/mxl/demo-stack.sh); the stack was not yet driven from Studio in a browser in that session
-(Studio was tried against the older [studio-stack.sh](../../tests/manual/mxl/studio-stack.sh) on 2026-11-30, see [05](05-studio.md)).
+the stack from [demo-stack.sh](../../tests/manual/mxl/demo-stack.sh); driven from Studio in a browser on 2026-12-02
+([below](#driven-from-studio-in-a-browser-2026-12-02-cpu-compositor-installed-images)).
 
 ## What it is
 
@@ -46,21 +46,57 @@ Ctrl-C stops the stack and removes its containers, volume and network. HLS and D
   AAC 48 kHz stereo (a first decode error on joining mid-stream, `non-existing PPS`, as with any SRT join before a keyframe).
 - A frame from HLS showed camera A's test pattern with its clock running.
 
-## Rehearsal of 30 minutes (2026-12-01, cold start, GPU compositor, 720p25, installed images; the CPU compositor is the demo's choice and was not yet run for 30 minutes)
+## Rehearsals of 30 minutes (cold start, 720p25, installed images)
 
-From a cold start with `PRECREATE=1`: the production activated, audio-follows-video was switched on for both inputs, and one controller
-connection sent a CUT or a one-second fade every 20 s for 30 minutes (89 switches: 89 executed, none rejected). A probe once a minute: the
+Each from a cold start with `PRECREATE=1`: the production activated, audio-follows-video was switched on for both inputs, and one
+controller connection sent a CUT or a one-second fade every 20 s for 30 minutes.
+
+### CPU compositor, the demo's choice (2026-12-02)
+
+`DUR=1800 tests/manual/mxl/rehearse.sh` passed: 89 switches, 89 executed, none rejected. In 29 probes a minute apart both HLS renditions
+rose by 31 to 32 segments a minute (2 s segments) and DASH answered 200; 7 of 7 containers were up at the end; SRT showed video in 5 of 5
+joins; the stack removed its containers and network when stopped. CPU in the probes, where 100 % is one of the 28 cores: Strom 259 to
+603 %, the programme channel 81 to 304 %, camera A 95 to 137 %, camera B 37 to 74 %; the whole stack at most about 10 cores. Memory: Strom
+388 to 430 MiB (largest 436, level from about the fifth minute), the programme channel 266 to 325 MiB (level from the third), the camera
+channels flat at about 171 and 180 MiB. The Nandi UI container was up beside the run, with a channel running at its start.
+
+### GPU compositor (2026-12-01)
+
+89 switches: 89 executed, none rejected. A probe once a minute: the
 HLS media sequence of both renditions rose by 30 to 32 every minute (2 s segments), DASH answered 200 every time, and no container stopped.
 Memory after 30 minutes: Strom 324 to 380 MiB (most of it in the first 7 minutes), the programme channel 268 to 322 MiB, the two camera
-channels flat at about 165 MiB. CPU, in 20 s probes: Strom 115 to 175 %, the programme channel 100 to 280 %, each camera 45 to 75 %. Not
-measured: the pictures and sound during the run (black, repeated or skipped pictures), anything beyond 30 minutes (no soak), Studio's own
-screen. A join of the SRT output shows decode errors (`non-existing PPS`) until the next keyframe, up to 2 s, as any SRT join does; in 21
+channels flat at about 165 MiB. CPU, in 20 s probes: Strom 115 to 175 %, the programme channel 100 to 280 %, each camera 45 to 75 %. A
+join of the SRT output shows decode errors (`non-existing PPS`) until the next keyframe, up to 2 s, as any SRT join does; in 21
 `ffprobe` joins after the run, one did not find the video stream in its probe time (the other 20 did), so a player may show nothing for
 a moment after connecting.
 
-`tests/manual/mxl/rehearse.sh` repeats this and prints a verdict (`DUR=1800 tests/manual/mxl/rehearse.sh`, `STROM_GPU=1` for the GPU). A two-minute
-run on the CPU compositor on 2026-12-01 passed (8 switches, all executed; HLS 31 to 32 segments a minute; 7 of 7 containers up; SRT video in
-5 of 5 probes); Strom used 390 to 628 % CPU there against 115 to 175 % with the GPU compositor, the programme channel 148 to 261 %.
+Neither rehearsal measured the pictures and sound during the run (black, repeated or skipped pictures), anything beyond 30 minutes (no
+soak), or Studio's own screen. `tests/manual/mxl/rehearse.sh` runs a rehearsal and prints the verdict (`STROM_GPU=1` for the GPU).
+
+## Driven from Studio in a browser (2026-12-02, CPU compositor, installed images)
+
+`PRECREATE=1 demo-stack.sh`, the Studio development server and a headless Chrome at 1600x900 on this host, one run.
+
+- The I/O page listed both cameras as healthy. **Activate** on the Productions page worked, and the Studio page showed live multiviewer and
+  programme previews about 12 s after it was opened.
+- **AUTO** (one-second fade) four times and **TAKE** (cut) four times, recorded from the SRT output (1864 pictures, every step 40 ms): all
+  eight landed on the chosen camera. Three of the four cuts were clean; one cut back to camera A had one black picture (R39), seen in
+  Studio's programme preview too.
+- With Studio's **AFV** buttons on for both cameras only the on-air camera's tone was heard. After a cut the outgoing tone fell below half
+  level at 140 to 180 ms and the incoming one passed half at 380 to 420 ms, a short dip at each switch. At a fade the changeover came up to
+  0.4 s before the middle of the visible mix.
+- **FTB** took the programme preview to black and back. Reloading the Studio page brought both previews back with the same programme and
+  preview selection and both AFV buttons on.
+- **Deactivate** (with its confirmation) and **Activate** on the Productions page: the Studio link was back 1.3 s after Activate in each of
+  four timed runs. While the production was off, HLS went on being written with a black picture and silence; after Activate the programme
+  came back on HLS with its sound without anything being restarted.
+- Strom kept more memory after each re-activation. With no viewer, six further deactivate and activate cycles took it from 819 MiB to
+  1.07 GiB (about 45 MiB a cycle, in uneven steps, not level after six); it then stayed flat for six idle minutes. Through the 30-minute
+  rehearsal, without a re-activation, it held about 430 MiB. The cause was not traced (R42).
+- The previews' ICE setup names a public STUN server; its request timed out twice in this run and the previews connected all the same.
+
+Not covered: making the sources, output and production by hand in Studio (done on 2026-11-30 against another stack, [05](05-studio.md)),
+Studio on another machine, a second operator, the phone layout.
 
 ## Switching, measured with the same stack ([04](04-nandi-chain.md#cut-and-auto-over-mxl-2026-12-01))
 
@@ -70,9 +106,13 @@ the CPU compositor 9 of 10 were clean and one had a single black picture at each
 
 ## What to leave alone, or say plainly
 
-- **Audio follows video** was measured through the controller (the messages Studio's buttons send), not through Studio's own button, in one
-  run: the sound follows the picture 150 ms after a cut and 250 to 410 ms ahead of the middle of a one-second fade. Without it both cameras'
-  tones stay on all the time. (A note of 2026-12-01 saying the sound was 1.4 to 2 s late was a fault in the check, register R40.)
+- **Audio follows video** is off until the AFV button of each camera is pressed; without it both cameras' tones stay on all the time. With
+  it, measured once through the controller and once through Studio's buttons, the sound follows a cut within 0.4 s and changes over up to
+  0.4 s before the middle of a one-second fade. (A note of 2026-12-01 saying the sound was 1.4 to 2 s late was a fault in the check,
+  register R40.)
+- **A cut back to camera A can show one black picture** (40 ms, R39), seen with the CPU compositor.
+- **Do not switch the production off and on more than the demo needs**: Strom keeps about 45 MiB more after each time (R42), and this host
+  has little free memory. Start the stack fresh before the demo.
 - **Do not claim** that MXL is cheaper than plain Nandi (no fair comparison has been made), that SCTE-35 from a camera passes the mixer (it
   does not), or that the lip-sync is exact: through the whole chain the sound is about 29 ms late at the median and within 80 ms in 15 of 15
   cold starts with the AAC fix, 60 ms and 11 of 15 without it. The installed images do not have the fix until they are rebuilt.
@@ -85,9 +125,10 @@ the CPU compositor 9 of 10 were clean and one had a single black picture at each
 
 ## Before the day
 
-1. `DUR=1800 tests/manual/mxl/rehearse.sh` on the CPU compositor, on the host the demo will run on, with nothing else heavy running (planned
-   2026-12-02, then again on the rebuilt images).
+1. `DUR=1800 tests/manual/mxl/rehearse.sh` on the CPU compositor, on the host the demo will run on, with nothing else heavy running (passed
+   2026-12-02 on the installed images; to be repeated on the rebuilt ones).
 2. Rebuild the images with the AAC fix (planned 2026-12-04, with the owner's approval; not the UI container without a separate yes):
    `utpl/transcoder:mxl` and `utpl/transcoder-test:mxl`.
 3. Run `tests/manual/mxl/openlive-chain.sh switch` and `... sync` once on the rebuilt images, and `demo-stack.sh` from a cold start, then
    Studio against it, ending with a recording of the outputs as a fallback.
+4. On the day: start `demo-stack.sh` fresh.

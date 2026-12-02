@@ -62,7 +62,8 @@ OpenLive (the images of step 3) and leaves them running; Studio ran from its dev
   listings. The real registry's answer (video and audio flows with their sizes) was read through OpenLive, not looked at in the dialog.
 - What the screen shows when activation is refused (a Strom without the blocks, a flow clash). Studio shows the backend's text in its usual
   error toast; this was not triggered.
-- Controller (switching, programme and multiview tiles) with an MXL source, the phone layout, and a Docker image of Studio (dev server only; the patch has no build script).
+- The phone layout, and a Docker image of Studio (dev server only; the patch has no build script). The controller page (switching,
+  programme and multiview tiles) with MXL sources was driven on 2026-12-02 ([06](06-demo.md#driven-from-studio-in-a-browser-2026-12-02-cpu-compositor-installed-images)).
 - Only two flows exist per camera here. A host with many flows has not been tried, and the datalist is not paged.
 
 ## Notes

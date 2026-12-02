@@ -2,7 +2,7 @@
 
 One list of what is open, with how far each item has got. Page [27](27-known-gaps-contradictions-and-remediation.md) keeps the findings and their history; this page keeps the state. Where they differ, the source and a test run win, and this page is corrected.
 
-State as of 2026-12-01. Versions: Nandi engine 1.1.0-beta.2-skandha.3 (GStreamer 1.24.2 patched, the Ubuntu `gstreamer1.0-fdkaac` 1.20 plugin beside it), MXL v1.1.0, Strom 1.28.2 (pin 0df2e4b), OpenLive pin 31fe60c. Nothing in this table has been pushed anywhere; "Deployed" means the owner's running containers.
+State as of 2026-12-02. Versions: Nandi engine 1.1.0-beta.2-skandha.3 (GStreamer 1.24.2 patched, the Ubuntu `gstreamer1.0-fdkaac` 1.20 plugin beside it), MXL v1.1.0, Strom 1.28.2 (pin 0df2e4b), OpenLive pin 31fe60c. Nothing in this table has been pushed anywhere; "Deployed" means the owner's running containers.
 
 **Original numbers.** The brief of 2026-12-01 refers to a report of 35 numbered items. That report is not in the tree, so the numbers are filled in only where the brief names them (10, 11, 12, 15, 17, 20, 22, 23, 24, 28, 29, 31, 32, 34), and the mapping of 15 and 17 to the rows below is the brief's section, not confirmed. Every other row has `-` until the report is available.
 
@@ -56,9 +56,10 @@ State as of 2026-12-01. Versions: Nandi engine 1.1.0-beta.2-skandha.3 (GStreamer
 | R36 | - | Chain | The chain's ad-marker check failed once (no `CUE-IN` on the return); the log was not kept | P3 | Integration | Unverified | n/a |
 | R37 | - | Tests | ffmpeg's DASH demuxer on a live manifest ran far past the requested length | P3 | Upstream | Unverified | n/a |
 | R38 | - | Docs | `AGENTS.md` still says a flow registry is not built (the owner's file, not edited) | P3 | Integration | Reproduced | n/a |
-| R39 | - | Strom | One black picture (40 ms) at each cut back to camera A, with the CPU compositor (1 run of 10; none with the GPU compositor in 3 runs, nor in a fourth with audio-follows-video on) | P3 | Integration | Reproduced once in 10 | n/a |
+| R39 | - | Strom | One black picture (40 ms) at a cut back to camera A, with the CPU compositor: at each such cut in 1 run of 10 of the switch test, and at 1 of 2 such cuts in a run driven from Studio (2026-12-02); none with the GPU compositor in 3 runs, nor in a fourth with audio-follows-video on | P3 | Integration | Reproduced (twice) | n/a |
 | R40 | - | Test | A check read the sound 1.4 to 2.0 s late behind the picture with audio-follows-video on; not real: `followlag` ignored the streams' start times. With that fixed the sound follows the picture within 0.4 s (+150 ms at a cut, -250 to -410 ms on a fade) | P3 | Integration | Fix validated (the check, one run of `openlive-chain.sh switch` with `AFV=1`, 2026-12-01; the mixer's own flow agrees) | n/a |
 | R41 | - | Nandi | An AAC block with `"encoder": "avenc_aac"` segfaults the engine at startup (encodebin reports a missing plugin); the same on the stock engine | P3 | Base | Reproduced (2026-12-01, stock and fixed) | no fix; `avenc_aac` is not usable from a channel's config |
+| R42 | - | Strom | Memory grows with each deactivate and activate of a production: 819 MiB to 1.07 GiB over six cycles with no viewer (about 45 MiB a cycle, not level after six), flat when idle; about 430 MiB through a 30-minute rehearsal without a re-activation | P3 | Unverified origin | Reproduced (2026-12-02, one run of six cycles) | n/a |
 
 **Out of scope (owner):** MXL Fabrics (step 6, skipped 2026-11-24), multi-audio output (WP6, dropped 2026-11-26), NMOS registry, mixer-aware SCTE-35 routing (a feature that needs approval).
 
@@ -81,4 +82,4 @@ State as of 2026-12-01. Versions: Nandi engine 1.1.0-beta.2-skandha.3 (GStreamer
 | R17 | The mixer does not carry SCTE-35 | Camera SCTE-35 into the chain | Say so in config validation, documentation and warnings; no advertisement policy | Owner, for any routing |
 | R34 | Not known; the reason for the alone-run failures was not captured | Alone with the stand-in video, 6 runs on each engine, 1 pass on each ([23](23-testing-and-validation.md)); the full run showed 2 of 3 events | Keep the run's output on failure, then find which event is missing and why | none |
 
-Rows not in this table (R06 to R08, R10, R12, R14, R18 to R33, R35 to R41) have their cause and evidence in the row of page [27](27-known-gaps-contradictions-and-remediation.md) they come from; the details above are added when work on the item starts.
+Rows not in this table (R06 to R08, R10, R12, R14, R18 to R33, R35 to R42) have their cause and evidence in the row of page [27](27-known-gaps-contradictions-and-remediation.md) they come from; the details above are added when work on the item starts.
