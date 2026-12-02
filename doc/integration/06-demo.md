@@ -134,8 +134,8 @@ the CPU compositor 9 of 10 were clean and one had a single black picture at each
   has little free memory. Start the stack fresh before the demo.
 - **Do not claim** that MXL is cheaper than plain Nandi (no fair comparison has been made), that SCTE-35 from a camera passes the mixer (it
   does not), or that the lip-sync is exact: through the whole chain the sound is about 29 ms late at the median and within 80 ms in 15 of 15
-  cold starts with the AAC fix, 60 ms and 11 of 15 without it. `utpl/transcoder:mxl` and `utpl/transcoder-test:mxl` have the fix since
-  2026-12-02; the Nandi UI container does not.
+  cold starts with the AAC fix, 60 ms and 11 of 15 without it. `utpl/transcoder:mxl`, `utpl/transcoder-test:mxl` and the Nandi UI
+  container have the fix since 2026-12-02.
 - **A failing MXL output stops the whole Strom programme** (R02). Do not pull one on screen. OpenLive refuses an activation that names a
   running camera's flow as an output.
 - **1080p25 repeats and skips pictures** in the mixer more than 720p25 does (R01). Keep the production at 1280x720 at 25.
@@ -148,7 +148,9 @@ the CPU compositor 9 of 10 were clean and one had a single black picture at each
 Done on 2026-12-02: `utpl/transcoder:mxl` and `utpl/transcoder-test:mxl` rebuilt with the AAC fix
 ([23](../codebase/23-testing-and-validation.md)), the 30-minute rehearsal on them, a run from Studio with everything made by hand, and the
 fallback video. The images from before the rebuild are kept under the tag `mxl-before-aac-fix`; to go back, tag each of them `mxl` again.
-The Nandi UI container was not rebuilt.
+The Nandi UI container was recreated from the rebuilt `utpl/transcoder:mxl` later that day (same compose project, `.env` and mounts, only
+the image changed; its engine, API and relay came up, and 25 s of RTMP test video came out as HLS with h264, AAC 48 kHz stereo and a SCTE-35 track).
+It had been running `mxl-before-aac-fix`; to go back, tag that image `mxl` again and recreate the container the same way.
 
 On the day:
 
