@@ -51,6 +51,15 @@ Ctrl-C stops the stack and removes its containers, volume and network. HLS and D
 Each from a cold start with `PRECREATE=1`: the production activated, audio-follows-video was switched on for both inputs, and one
 controller connection sent a CUT or a one-second fade every 20 s for 30 minutes.
 
+### Smoke run of 3 minutes, two days before the demo (2026-12-05)
+
+`DUR=180 EVERY=20 tests/manual/mxl/rehearse.sh`, CPU compositor, cold start, with the Nandi UI container up beside it and nothing else heavy
+running. All checks held: 8 switches, 8 executed, none rejected; both HLS renditions rose by 31 segments a minute (2 s segments: 30) in 3
+probes and DASH answered 200 each time; 7 of 7 containers were up at the end; SRT showed video in 5 of 5 joins; the stack stopped itself.
+In the probes: Strom 431 to 467 % CPU and 526 to 532 MiB, the programme channel 123 to 192 % and 269 to 322 MiB, camera A 67 to 72 % and 207
+MiB, camera B 66 to 72 % and 178 to 179 MiB. It shows that the stack still starts and runs after the changes of 2026-12-02; like the
+longer rehearsals it does not look at pictures or sound, and it is too short to say anything about memory over time.
+
 ### CPU compositor on the rebuilt images (2026-12-02)
 
 `DUR=1800 tests/manual/mxl/rehearse.sh` on the images rebuilt with the AAC fix passed: 89 switches, 89 executed, none rejected; both HLS
