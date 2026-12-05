@@ -126,6 +126,34 @@ soak), or Studio's own screen. `tests/manual/mxl/rehearse.sh` runs a rehearsal a
 
 Not covered: Studio on another machine, a second operator, the phone layout.
 
+### A source that arrives over SRT (2026-12-05, CPU compositor)
+
+A customer's SRT link goes into a Nandi channel whose input is that link and whose `inputs[0].mxlTap` names two new flow ids; Studio then
+takes those ids as an MXL source, like a camera. Tried once on the demo stack: an `ffmpeg` SRT listener on the host (1280x720 at 25,
+H.264 and AAC, colour bars and a 700 Hz tone), a channel on the stack's MXL volume with `srt://172.17.0.1:9555?mode=caller` as its input
+and a 320x180 output nobody reads (without an output the input errors).
+
+- The engine found the MPEG-TS stream, started both taps and wrote 750 pictures in each 30 s (25 fps). The flow registry listed the two flows
+  as `video/v210` 1280x720 at 25 and `audio/float32`, both with a writer.
+- In Studio, a New Source of type MXL with those ids and 500 ms showed `HEALTHY`. In a production with it as input 1 and camera A as input
+  2, the source showed in the multiviewer, on the controller and as a mixer strip, and its colour bars were on the programme: HLS 720p
+  h264 1280x720 with AAC, the 440 Hz tone (camera A, audio-follows-video off) and the 700 Hz tone both in the sound.
+- One feed, one run. Not tried: another picture size or frame rate than 720p25, an SRT link in listener mode, a feed that drops and
+  returns, the Nandi UI container as the channel (its MXL volume, `nandi-ui_mxl-domain`, is not the stack's).
+
+### Strom ran out of open files (2026-12-05)
+
+On the test stack, Strom's open files stood at 857 of 1024 after about 40 minutes with the Studio page opened several times (a warning in
+its log from then, "File descriptor usage high"), at 1008 three minutes later, and Strom died at the limit with `Too many open files` (exit
+133). The previews, the controller and the mixer stop with it; the programme channel goes on writing HLS without a live picture. The
+cause of the climb is not traced. In a fresh stack, with the page reloaded four times, the count went from 96 to 197 at its highest and was
+138 a minute later, so a reload does not leave a fixed number open.
+
+`openlive-lib.sh` now starts Strom with `--ulimit nofile=65536:65536` (`STROM_NOFILE` changes it). A 3-minute smoke run on it passed (8
+switches, 8 executed; HLS 31 segments a minute; DASH 200; SRT video in 5 of 5; 7 of 7 containers up). The 30-minute rehearsals above
+ran without the raised limit and did not crash; they were not repeated with it. On the day: open Studio once and do not reload
+it more than needed.
+
 ## Switching, measured with the same stack ([04](04-nandi-chain.md#cut-and-auto-over-mxl-2026-12-01))
 
 Through the controller (the calls Studio's buttons make): CUT, one-second fade and `SET_PVW` with `TAKE`, camera A to B and back. At
