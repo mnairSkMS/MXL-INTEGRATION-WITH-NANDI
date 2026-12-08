@@ -557,40 +557,59 @@ The registry is three checks that use only the files of the domain and MXL's own
 - **Not run:** another frame rate or interlaced source through the engine (the arithmetic is unit tested at 25, 29.97, 50 and 59.94); a cue near the 3000-byte limit through the real data sink (only the size model is tested: a 2800-byte section worked in the trial with a bigger header); a writer restart in the middle of a cue; a reader that joins late (the trial showed it works; not repeated in the engine); four-hour soak; SCTE-35 passthrough output type other than the MPEG-TS one; the installed images.
 - **The packet identifier is a placeholder.** Nothing outside Nandi reads the flow.
 - **The cue is on the frame within one frame, not exactly:** the splice time is a whole number of frames (the writer rounds to the nearest), on top of the time the source's demuxer gives; measured −37 to +3 ms.
-- **A data flow is for a programme output only** (no source tap), and a worker needs the video or audio flow as well.
+- **A data flow is written by a programme output or by a source tap** (since 2026-12-08, [below](#camera-cues-through-the-strom-mixer)), and a worker needs the video or audio flow as well.
 - **The reader waits for the picture or sound to settle the input's shift** before it takes cues, so a cue whose whole window passes before that is lost; the repeats make this only a matter of the first second.
 
 ## Camera cues through the Strom mixer
 
-**Status (2026-12-08): compiled and unit-tested; not yet run through the mixer. No image holds it.** A way to carry the SCTE-35 of the camera on
-air into the programme (register R17).
+**Status (2026-12-08): built into the Nandi, Strom and OpenLive images and run through the mixer.** The SCTE-35 of the camera on
+air goes into the programme (register R17).
 
-- **How.** Strom's MXL Output block reads the data flow of every mixer input that has one and writes a data flow beside the
-  programme's picture: for every programme frame, the grain of the picture the mixer shows there, bytes unchanged, or an empty
-  grain. The mixer is not changed; the block asks it which input is on air. Strom does not parse the cues.
-- **Camera side.** The source tap cannot write a data flow, so a camera that sends cues publishes through an output of type `mxl`
-  with `video`, `audio` and `data` (built and tested, [above](#scte-35-over-mxl-step-5-wp2)), not through `mxlTap`. That output
-  writes the finished programme of the camera channel, so a lost source shows there as the channel shows it. It uses the same
-  `MxlTap` side pipeline as the source tap, but the run that stops and kills a reader was made on the source tap only. It was
-  measured at +0.10 to +0.16 core on a canvas shared with the on-air output
-  ([the programme output](#results-720p25-h264--aac-source-into-a-720p25-channel-unless-stated-1)); in the demo cameras it has a
-  720p canvas of its own, and that cost was not measured.
+- **Camera side.** `inputs[n].mxlTap.data.flowId`: the source tap writes the channel's cues beside the picture, one grain per frame.
+  It gets what the channel gives its outputs: the source's own cues after any POIS conditioning, and cues made in that channel
+  (scheduled events). It gets them also while local ad insertion suppresses them on the outputs, because the tap holds the source.
+  Only for an input with one address that is not a playlist; others are refused at start.
+- **Mixer.** Strom's MXL Output block reads the data flow of every mixer input that has one and writes a data flow beside the
+  programme's picture: for every programme frame, the grain of the picture in it, bytes unchanged, or an empty grain. Which picture
+  that is, it asks the compositor (`samples-selected`). Matching by time stamp found nothing: a source that arrives late is composed
+  into later frames. The mixer is not changed, and Strom does not parse the cues.
 - **Programme side.** `inputs[n].transport.mxl.data.flowId`, as for any MXL input.
-- **Engine change.** A mixer takes a pending cue away at a cut and brings it back at the cut back. The reader treated a cue
-  missing for more than 1.5 s as new, so it would have spliced twice; `mxl_carrier::Deduper` now also remembers the splice time
-  and keeps the cue until it has passed.
-- **Rules.** During a transition the incoming input's cues are taken from its start; with a picture-in-picture, the background
-  input's; during fade to black, none. A cue already passed on is not taken back by a cut. A later cue from a camera that is off
-  air, such as the return from a break, is not passed on.
+- **Rules** (my choice, open to change). During a transition the incoming input's cues are taken from its start; with a
+  picture-in-picture, the background input's; during fade to black, none. A cue already passed on is not taken back by a cut. A later
+  cue from a camera that is off air, such as the return from a break, is not passed on.
+- **Engine changes.** `mxl_carrier::Deduper` remembers a cue's splice time, so a cue that a mixer takes away at a cut and brings
+  back is not taken twice. `mxl_carrier::CueQueue` dropped a cue as stale 3 s after it came even while frames were carrying it, so a
+  reader that started later (a cut to that camera) got nothing for any cue sent more than 3 s ahead; only a cue no frame has had is
+  now dropped. That fault was in the engine since Step 5.
 - **Where.** Strom `backend/src/blocks/builtin/mxl/` (`cues.rs`; `reader.rs`, moved out of `input.rs`; `output.rs`); OpenLive
-  `dataFlowId` on `mxl` sources and outputs; one Studio field; `CUES=1` in `tests/manual/mxl/demo-stack.sh`.
-- **Checked (2026-12-08).** Strom: `cargo test --lib mxl` 19 of 19, clippy with warnings as errors and `cargo fmt` clean.
-  OpenLive: type check and 2325 tests. Studio: type check, lint and 701 tests. Engine: scratch build, `ctest` 13 of 13, and
-  `mxl/input/13-scte-data`, `input/14-scte-alignment` and `worker/07-cue-worker-restart` pass on that build.
-- **Not done.** No run shows that a copied grain lands on the right picture of the mixed programme, which `input/14` shows for
-  two engines without a mixer. `tests/manual/mxl/openlive-chain.sh mixercues` is written for that (two cameras with cues of
-  their own, cuts between them, checked by `cue_check.py`) and needs the new images. MXL Input's refactoring has not been run
-  in a flow either. The demo's test cameras send no cues.
+  `dataFlowId` on `mxl` sources and outputs; one Studio field; engine `mxltap.cpp`, `channel.cpp`, parser; `CUES=1` in
+  `tests/manual/mxl/demo-stack.sh`.
+
+### Results (2026-12-08)
+
+Two cameras with cues of their own (`splice_insert`, sent 5 s ahead), 720p25, the CPU compositor, `delayMs` 500. The programme's SRT
+output is checked by `cue_check.py`, which reads from each picture what the mixer was doing.
+
+| Run | Result |
+|---|---|
+| `openlive-chain.sh mixercues` (cuts) | Every cue due came out once, none of an off-air camera: on air throughout 7, cut away before the splice 4, cut to after the cue was sent 4, away over 1.5 s and back 4, off air throughout 4. Largest distance from the right picture 16.8 ms (10 cues), limit 45 |
+| `openlive-chain.sh mixereffects` (14 s fade, fade to black, picture-in-picture) | Every rule held: incoming camera of a fade 2 and outgoing 1, faded to black 2, background of a picture-in-picture 4 and inset 5. Distance from the picture 3.2 ms (only 1 cue could be compared) |
+| `openlive-chain.sh run` (no cues) | 46 checks, no failure. One earlier run that day had one repeated picture in the four outputs; it did not come back |
+
+- **Unit tests.** Strom `cargo test --lib mxl` 21 of 21 (one against a real compositor), clippy and `cargo fmt` clean; OpenLive type
+  check and 2325 tests; Studio type check, lint and 701 tests; engine `ctest` 13 of 13.
+- **Engine tests.** The new `tap/16-scte-alignment` (a source's cues through its tap land within 45 ms, measured 8 to 33; a cue
+  made in that channel arrives 48 to 72 ms from where the channel's own output puts it), `input/13-scte-data`,
+  `input/14-scte-alignment`, `worker/07-cue-worker-restart` and `mxl/programme` (7 of 7) pass with the `CueQueue` change. `mxl/tap`
+  16 of 16 was run before it.
+- **Demo stack.** `demo-stack.sh` with `CUES=1` and `PRECREATE=1` started, activated, wrote the programme's cue data and ran 30 s
+  without a warning from MXL Output.
+- **A source later than its `delayMs` freezes in the mixer.** Seen when the cue cameras published through an output of type `mxl`:
+  their frames arrived about 0.9 s late against a delay of 500 ms, and the programme held each camera's first picture. Source taps
+  arrive about 0.1 s late. MXL Output warns when it finds no cue data of the input on air.
+- **Not covered.** A time offset set on a source in OpenLive is not followed (its cues would be misplaced or lost; not tried).
+  GPU compositor, 1080p, long runs, POIS conditioning or local ad insertion with a tapped data flow, and the Studio field in a
+  browser were not tried. The demo's test cameras send no cues.
 
 ## The worker: a channel split in two (Step 5, WP3)
 

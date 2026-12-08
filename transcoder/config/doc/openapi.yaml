@@ -523,8 +523,8 @@ components:
     MxlTapParameters:
       type: object
       description: >
-        Optional copy of the input's decoded video and audio into MXL (Media eXchange Layer)
-        flows, readable by other processes. The channel is never affected by the tap: if it
+        Optional copy of the input's decoded video and audio (and, with "data", its SCTE-35) into MXL
+        (Media eXchange Layer) flows, readable by other processes. The channel is never affected by the tap: if it
         cannot run, it stops itself and is retried every few seconds. Applies to the first decoded
         video stream and the first decoded audio stream of a single (non-playlist) input.
         The MXL elements (mxlsink) must be installed; otherwise the tap is skipped with a warning.
@@ -555,6 +555,18 @@ components:
               maximum: 8
               default: 2
               description: Channels of the flow. The source is mixed to this count.
+          required:
+            - flowId
+        data:
+          type: object
+          description: >
+            The SCTE-35 the channel gives its outputs (the source's own, after any POIS conditioning, and the cues made in the
+            channel), in a data flow (SMPTE ST 291) with one grain per video frame.
+            Needs "video". Only for an input with one address that is not a playlist.
+          properties:
+            flowId:
+              type: string
+              format: uuid
           required:
             - flowId
       required:

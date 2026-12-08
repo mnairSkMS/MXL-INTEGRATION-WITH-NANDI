@@ -21,7 +21,7 @@ def main():
     xml = subprocess.run(["tstables", "--pid", pid, "--tid", "0xFC", "--max-tables", "2000", "--xml-output", "-", ts],
                          capture_output=True, text=True).stdout
     seen = {}
-    for table in ET.fromstring(xml).iter("splice_information_table"):
+    for table in ET.fromstring(xml).iter("splice_information_table") if xml.strip() else []:   # no section: tstables writes nothing
         adjustment = number(table.get("pts_adjustment", "0"))
         for insert in table.iter("splice_insert"):
             if insert.get("splice_event_cancel") == "true" or insert.get("pts_time") is None:

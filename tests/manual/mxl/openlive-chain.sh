@@ -4,7 +4,7 @@
 # a Nandi programme channel (MXL input) -> HLS (two renditions), DASH and SRT. Needs Docker, python3, curl, couchdb:3,
 # the Nandi test image, the Strom MXL image, an OpenLive image (docker/openlive-mxl/build.sh) and the test licence.
 #
-#   tests/manual/mxl/openlive-chain.sh [run|sync|flows|cues|switch|mixercues]
+#   tests/manual/mxl/openlive-chain.sh [run|sync|flows|cues|switch|mixercues|mixereffects]
 #       env: SIZE (1280x720), CAM_DELAY_MS (the delay of Strom's MXL inputs, 500), STROM_GPU=1,
 #            AFV=1 (switch only) sends AFV_SET for both inputs first, as an operator's screen does, and measures how late the
 #            sound follows the picture (150 ms after a cut, 250 to 410 ms before the middle of a fade; R40 was a fault in the check),
@@ -26,6 +26,8 @@
 # (audio follows video, an operator's switch per input) the sound must be the camera on air.
 # mixercues: both cameras send SCTE-35 of their own and the mixer is cut between them; the programme must carry the cues of the
 # camera on air, in their place against the picture (cue_check.py). About 3 minutes.
+# mixereffects: the same with a 14 s fade, a fade to black and a picture-in-picture instead of cuts: the incoming camera's cues
+# go out from the start of a fade, none while faded to black, the background camera's in a picture-in-picture.
 
 [ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (WORKING-RULES.md)
 MODE="${1:-run}"
@@ -59,7 +61,9 @@ CUE_B=11111111-0000-4000-8000-00000000002b
 PGM_CUE=""
 CUE_FEED=""
 FLOWS_WANTED=4
-if [ "$MODE" = mixercues ]; then PGM_CUE=11111111-0000-4000-8000-0000000000f2 CUE_FEED=1 FLOWS_WANTED=6; fi
+PIPS=""
+if [[ $MODE == mixer* ]]; then PGM_CUE=11111111-0000-4000-8000-0000000000f2 CUE_FEED=1 FLOWS_WANTED=6; fi
+[ "$MODE" = mixereffects ] && PIPS=',"num_pips":"1"'
 NET=chain-mxl-$$
 VOL=chain-mxl-$$
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/chain-mxl-XXXXXX"); chmod 0777 "$OUT"; mkdir -m 0777 "$OUT/pgm"
@@ -99,7 +103,7 @@ cp "$HERE/chain_check.py" "$HERE/mxl_writes.py" "$ROOT/tests/framework/schema/db
 # One container per camera: a live H.264/AAC source over UDP into a channel whose input is tapped into MXL. A channel
 # needs an output for its input to run, so each has a very small one that nobody reads.
 chain_sources "$([ "$MODE" = sync ] && echo sync || echo default)"
-# A camera's source with cues: a picture that flashes white every 4 s, and twelve splice_insert events 6 s apart, each sent
+# A camera's source with cues: a picture of a colour of its own that flashes white every 4 s, and twelve splice_insert events 6 s apart, each sent
 # 5 s before its splice (tsp hangs with more than twelve).
 cue_source() {  # cue_source <a|b> <first event id> <pts_time of the first splice, s> <cb> <cr>
     local k
@@ -119,7 +123,7 @@ cue_source() {  # cue_source <a|b> <first event id> <pts_time of the first splic
             -P filter --negate --pid 0x1FFF -O file /work/cue-$1.ts" > "$OUT/cue-$1.log" 2>&1 || { echo "FAIL: camera $1's cue source could not be made"; tail -5 "$OUT/cue-$1.log"; exit 1; }
 }
 if [ -n "$CUE_FEED" ]; then
-    cue_source a 100 100 128 128
+    cue_source a 100 100 128 200
     cue_source b 200 103 200 100
     cp "$HERE/cue_check.py" "$ROOT/tests/framework/scte_events.py" "$OUT/"
     camera_config cam-a $CAM_A $AUD_A $CUE_A
@@ -223,7 +227,7 @@ call POST /sources "{\"name\":\"Cues\",\"streamType\":\"mxl\",\"address\":\"\",\
     || fail "an MXL source whose data flow is its video flow: HTTP $CODE ${BODY:0:200}"
 OUTPUT=$(create /outputs "{\"name\":\"MXL PGM\",\"outputType\":\"mxl\",\"mxl\":$(flows_of $PGM $PGM_AUD "$(data_of $PGM_CUE)")}") || exit 1
 PROD=$(create /productions '{"name":"chain"}') || exit 1
-call PATCH "/productions/$PROD" "{\"values\":{\"pgm_resolution\":\"$SIZE\",\"pgm_framerate\":\"25/1\"}}"
+call PATCH "/productions/$PROD" "{\"values\":{\"pgm_resolution\":\"$SIZE\",\"pgm_framerate\":\"25/1\"$PIPS}}"
 [ "$CODE" = 200 ] || fail "production values: HTTP $CODE ${BODY:0:200}"
 create "/productions/$PROD/sources" "{\"sourceId\":\"$SRC_A\",\"mixerInput\":\"video_in_0\"}" > /dev/null || exit 1
 create "/productions/$PROD/sources" "{\"sourceId\":\"$SRC_B\",\"mixerInput\":\"video_in_1\"}" > /dev/null || exit 1
@@ -363,7 +367,7 @@ ws.onmessage = (e) => {
   } else if (['ACK', 'SWITCH_REJECTED', 'ERROR'].includes(m.type)) log(`${m.type} ${JSON.stringify(m).slice(0, 200)}`);
 };
 ws.onerror = (e) => { log(`error ${e.message || ''}`); process.exit(2); };
-setTimeout(() => { log('no snapshot'); process.exit(3); }, 60000);
+setTimeout(() => { if (!started) { log('no snapshot'); process.exit(3); } }, 60000);
 JS
 }
 if [ "$MODE" = switch ]; then
@@ -389,11 +393,25 @@ if [ "$MODE" = switch ]; then
     exit $RC
 fi
 
-if [ "$MODE" = mixercues ]; then
+if [[ $MODE == mixer* ]]; then
     # Times are seconds of the cameras' sources (they started with the camera containers). Camera A's splices are near 98.6 + 6k,
-    # camera B's 3 s later. A on air, twice left for 2 s while a cue of it is pending; then cuts every 3.9 s; then B alone.
-    cut_to() { echo "[$(($1 - 90000)),{\"type\":\"CUT\",\"mixerInput\":\"video_in_$2\",\"cmdId\":\"c$1\"}]"; }
-    SEQ="[$(cut_to 107000 1),$(cut_to 109000 0),$(cut_to 119000 1),$(cut_to 121000 0),$(cut_to 127000 1),$(cut_to 130900 0),$(cut_to 134800 1),$(cut_to 138700 0),$(cut_to 142600 1),$(cut_to 146500 0),$(cut_to 150000 1)]"
+    # camera B's 3 s later.
+    # at <ms of the sources> <controller message without cmdId>
+    at() { echo "[$(($1 - 90000)),{$2,\"cmdId\":\"m$1\"}]"; }
+    cut_to() { at $1 "\"type\":\"CUT\",\"mixerInput\":\"video_in_$2\""; }
+    if [ "$MODE" = mixercues ]; then
+        scenario=cuts
+        # A on air, twice left for 2 s while a cue of it is pending; then a few cuts 3.9 s apart or more; then B alone.
+        SEQ="[$(cut_to 107000 1),$(cut_to 109000 0),$(cut_to 119000 1),$(cut_to 121000 0),$(cut_to 127000 1),$(cut_to 130900 0),$(cut_to 134800 1),$(cut_to 138700 0),$(cut_to 142600 1)]"
+    else
+        scenario=effects
+        # a 14 s fade to B; 14 s faded to black; back to A, then A with B inset
+        SEQ="[$(at 100000 '"type":"TRANSITION","mixerInput":"video_in_1","transitionType":"fade","durationMs":14000'),
+            $(at 118000 '"type":"FTB","active":true,"durationMs":200'),$(at 132000 '"type":"FTB","active":false,"durationMs":200'),
+            $(cut_to 133000 0),
+            $(at 134000 '"type":"SET_PIP","pip":0,"bg":0,"zones":[{"rect":{"x":0.6,"y":0.6,"w":0.35,"h":0.35},"capacity":1,"sources":[1]}]'),
+            $(at 135000 '"type":"TAKE","pip":0,"transitionType":"cut"')]"
+    fi
     late=$((SECONDS - CAM_START - 90))
     [ $late -le 1 ] || { fail "the chain took too long to start: ${late} s past the first cut's time"; exit 1; }
     [ $late -ge 0 ] || sleep $((-late))
@@ -403,7 +421,11 @@ if [ "$MODE" = mixercues ]; then
     controller "$SEQ"
     wait $p1
     sed "s/^/note: controller: /" "$OUT/controller.log"
-    in_pgm "timeout 600 python3 -I /work/cue_check.py /work/cue-a.ts /work/cue-b.ts /runtime/mixcues.ts /runtime/engine.log" > "$OUT/cue-check.txt" 2>&1 || RC=1
+    # the engine's log reaches the file in blocks: it is whole only once the engine has ended
+    in_pgm 'pkill -INT -x transcoder'
+    timeout 60 docker wait "programme-$$" > /dev/null || fail "the programme channel did not stop"
+    docker run --rm --user 1000:1000 -v "$OUT:/work:ro" --entrypoint python3 "$NANDI" -I /work/cue_check.py /work/cue-a.ts /work/cue-b.ts \
+        /work/pgm/mixcues.ts /work/pgm/engine.log $scenario > "$OUT/cue-check.txt" 2>&1 || RC=1
     cat "$OUT/cue-check.txt"
     exit $RC
 fi

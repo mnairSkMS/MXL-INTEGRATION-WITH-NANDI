@@ -1,23 +1,20 @@
 # The Nandi side of the chain, shared by openlive-chain.sh and demo-stack.sh: two camera channels (a live H.264/AAC source over
 # UDP into a channel whose input is tapped into MXL) and the programme channel (MXL input -> HLS in two renditions, DASH and SRT).
-# With SCTE-35 data flows (camera_config's fourth argument, PGM_CUE) a camera publishes through an output of type "mxl" instead of
-# the tap, which cannot carry cues, and the programme channel reads the programme's data flow.
+# With SCTE-35 data flows (camera_config's fourth argument, PGM_CUE) a camera's tap also writes its cues, and the programme channel
+# reads the programme's data flow.
 # Source it after setting NANDI, ENGINE_MOUNT, ENGINE_BIN, ENGINE_LIBS, OUT (a world-writable directory), VOL, LICENCE, SIZE,
 # CAM_A, CAM_B, AUD_A, AUD_B, PGM, PGM_AUD, CONTAINERS and the functions fail, ok and note. The caller starts the cameras.
 
 LOGGER='"application": { "logger": { "transcoder": { "level": "log", "console": { "enable": true, "colors": false, "stderr": false } } } }'
 camera_config() {  # camera_config <name> <video flow> <audio flow> [data flow]
-    local version=1.4.2 tap mxl_output=""
-    tap=", \"mxlTap\": { \"domain\": \"/run/mxl\", \"video\": { \"flowId\": \"$2\" }, \"audio\": { \"flowId\": \"$3\", \"channels\": 2 } }"
-    if [ -n "${4:-}" ]; then
-        version=1.5.0 tap=""
-        mxl_output="{ \"type\": \"mxl\", \"name\": \"programme\", \"mxl\": { \"domain\": \"/run/mxl\", \"video\": { \"flowId\": \"$2\", \"width\": ${SIZE%x*}, \"height\": ${SIZE#*x}, \"rate\": 25 }, \"audio\": { \"flowId\": \"$3\", \"channels\": 2 }, \"data\": { \"flowId\": \"$4\" } } },"
-    fi
+    local data=""
+    [ -n "${4:-}" ] && data=", \"data\": { \"flowId\": \"$4\" }"
+    local tap=", \"mxlTap\": { \"domain\": \"/run/mxl\", \"video\": { \"flowId\": \"$2\" }, \"audio\": { \"flowId\": \"$3\", \"channels\": 2 }$data }"
     cat > "$OUT/$1.json" <<JSON
-{ "version": "$version", $LOGGER,
+{ "version": "1.4.2", $LOGGER,
   "transcoder": {
     "inputs": [ { "transport": { "uri": "udp://127.0.0.1:2222" }$tap } ],
-    "outputs": [ $mxl_output { "transports": [ { "uri": "udp://127.0.0.1:4444" } ], "container": "mpegts", "streams": [
+    "outputs": [ { "transports": [ { "uri": "udp://127.0.0.1:4444" } ], "container": "mpegts", "streams": [
       { "type": "audio", "codec": "aac", "audio": { "rate": 48000, "channels": 2 }, "aac": { "encoder": "fdkaacenc", "properties": { "bitrate": "128000" }, "caps": {} } },
       { "type": "video", "codec": "h264", "video": { "width": 320, "height": 180 }, "h264": { "encoder": "x264enc", "properties": { "key-int-max": "50", "tune": "zerolatency", "speed-preset": "ultrafast", "bitrate": "300" }, "caps": {} } } ] } ] } }
 JSON

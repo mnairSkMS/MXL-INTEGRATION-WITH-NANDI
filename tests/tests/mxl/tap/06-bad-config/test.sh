@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A wrong mxlTap block is refused when the engine starts, with a message that names it: no UUID,
-# no domain, no flow, equal ids, too many channels. A correct block starts.
+# no domain, no flow, equal ids, too many channels, a data flow without video or with a taken id. A correct block starts.
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 . ${SCRIPT_DIR}/../../../../framework/mxl.sh
@@ -28,6 +28,8 @@ check_refused no-flow      "{\"domain\":\"/run/mxl\"}"                          
 check_refused same-ids     "{\"domain\":\"/run/mxl\",\"video\":{\"flowId\":\"$U1\"},\"audio\":{\"flowId\":\"$U1\"}}"     "different flow ids"
 check_refused nine-channels "{\"domain\":\"/run/mxl\",\"audio\":{\"flowId\":\"$U2\",\"channels\":9}}"                     "must be 1 to 8"
 check_refused no-flowid    "{\"domain\":\"/run/mxl\",\"video\":{}}"                                                       "flowId is required"
+check_refused data-no-video "{\"domain\":\"/run/mxl\",\"audio\":{\"flowId\":\"$U2\"},\"data\":{\"flowId\":\"$U1\"}}"           "needs a video flow"
+check_refused data-same-id  "{\"domain\":\"/run/mxl\",\"video\":{\"flowId\":\"$U1\"},\"data\":{\"flowId\":\"$U1\"}}"           "flow id of its own"
 
 # A correct block is accepted: the engine starts and keeps running.
 mxl_write_config $MXL_TMP/good.json "$(mxl_tap_json /run/mxl)"

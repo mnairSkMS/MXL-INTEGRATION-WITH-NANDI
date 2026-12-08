@@ -487,6 +487,7 @@ class Application::Pimpl {
 
                         addWriter(inParams.getMxlTap().getDomain(), inParams.getMxlTap().getVideoFlowId(), who + ".video");
                         addWriter(inParams.getMxlTap().getDomain(), inParams.getMxlTap().getAudioFlowId(), who + ".audio");
+                        addWriter(inParams.getMxlTap().getDomain(), inParams.getMxlTap().getDataFlowId(), who + ".data");
 
                         if (const auto *mxlInput = dynamic_cast<const transcoder::MxlInputTransportParameters *>(
                             inParams.getTransportParameters(Protocol::MXL)

@@ -28,8 +28,8 @@ static utpl::Pid _parseStreamPid(const nlohmann::json &json) {
 // Two streams, or a stream and the SCTE-35 track, on one PID would break the multiplex.
 // The domain, flow ids and audio channels of an MXL block: the input's "mxlTap" and the output's "mxl"
 // have the same keys. `where` names the block in the messages ("transcoder.inputs[0].mxlTap").
-// `allowData` is true for the output, which may also name a "data" flow for SCTE-35.
-static utpl::transcoder::MxlTapParameters _parseMxlFlows(const nlohmann::json &json, const std::string &where, bool allowData = false) {
+// Either may also name a "data" flow for SCTE-35.
+static utpl::transcoder::MxlTapParameters _parseMxlFlows(const nlohmann::json &json, const std::string &where) {
     utpl::transcoder::MxlTapParameters tap;
 
     if (! json.is_object()) {
@@ -65,13 +65,7 @@ static utpl::transcoder::MxlTapParameters _parseMxlFlows(const nlohmann::json &j
     tap.setVideoFlowId(parseFlowId("video"));
     tap.setAudioFlowId(parseFlowId("audio"));
 
-    if (json.contains("data") && ! json["data"].is_null()) {
-        if (! allowData) {
-            throw utpl::InvalidArgumentException(where + ".data is not supported here: only an MXL output carries SCTE-35 in a data flow");
-        }
-
-        tap.setDataFlowId(parseFlowId("data"));
-    }
+    tap.setDataFlowId(parseFlowId("data"));
 
     if (tap.getVideoFlowId().empty() && tap.getAudioFlowId().empty()) {
         throw utpl::InvalidArgumentException(where + " needs a video or an audio flow");
@@ -859,6 +853,14 @@ app::ApplicationConfig app::MultiVersionConfigJsonParser::parse(const std::strin
 
                             const auto tap = _parseMxlFlows(tapJson, "transcoder.inputs[" + std::to_string(inputIndex) + "].mxlTap");
 
+                            // The cues of a playlist, or of an input with several addresses, are not handed to the tap: refused
+                            // rather than accepted and lost.
+                            if (! tap.getDataFlowId().empty() && (inputParams.getUris().size() != 1 || inputParams.getUris()[0].find("pls+") != std::string::npos)) {
+                                throw utpl::InvalidArgumentException(
+                                    "transcoder.inputs[" + std::to_string(inputIndex) + "].mxlTap.data is for an input with one address that is not a playlist"
+                                );
+                            }
+
                             inputParams.setMxlTap(tap);
 
                             // A tap and an input on the same flow would have the engine write what it reads.
@@ -867,8 +869,8 @@ app::ApplicationConfig app::MultiVersionConfigJsonParser::parse(const std::strin
                             );
 
                             if (mxlInput && ! inputParams.getUris().empty() && _mxlDomainOfUri(inputParams.getUris()[0]) == tap.getDomain()) {
-                                for (const auto &flowId : { tap.getVideoFlowId(), tap.getAudioFlowId() }) {
-                                    if (! flowId.empty() && (flowId == mxlInput->getVideoFlowId() || flowId == mxlInput->getAudioFlowId())) {
+                                for (const auto &flowId : { tap.getVideoFlowId(), tap.getAudioFlowId(), tap.getDataFlowId() }) {
+                                    if (! flowId.empty() && (flowId == mxlInput->getVideoFlowId() || flowId == mxlInput->getAudioFlowId() || flowId == mxlInput->getDataFlowId())) {
                                         throw utpl::InvalidArgumentException(
                                             "transcoder.inputs[" + std::to_string(inputIndex) + "].mxlTap writes flow " + flowId + ", which the same input reads"
                                         );
@@ -933,7 +935,7 @@ app::ApplicationConfig app::MultiVersionConfigJsonParser::parse(const std::strin
                             }
 
                             const auto &mxlJson = output["mxl"];
-                            const auto  mxl     = _parseMxlFlows(mxlJson, where, true);
+                            const auto  mxl     = _parseMxlFlows(mxlJson, where);
 
                             outputParams.setMxl(mxl);
 

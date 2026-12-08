@@ -14,6 +14,7 @@
 #include "utpl/transcoder/channel/flowline.h"
 
 #include "utpl/transcoder/channel/connector.h"
+#include "utpl/transcoder/mxltap.h"
 
 #include "utpl/transcoder/stream/input/image.h"
 #include "utpl/transcoder/stream/input/video.h"
@@ -626,6 +627,7 @@ class transcoder::Channel::Pimpl {
 
             this->_inputs.clear();
             this->_outputs.clear();
+            this->_tappedInputs.clear();
 
             {
                 // Bumps the generation, so any hold still alive releases quietly rather than
@@ -638,6 +640,8 @@ class transcoder::Channel::Pimpl {
         }
 
         void addInput(std::shared_ptr<Input> &input) {
+            this->_tappedInputs.push_back(input);
+
             input->onScteData([this](const Scte35Data &data) {
                 this->injectScte35Event(data);
             });
@@ -1069,6 +1073,15 @@ class transcoder::Channel::Pimpl {
                 callback(data);
             }
 
+            // An input copied into MXL with a data flow gets the cues the outputs get: its own, after any conditioning, and
+            // those made in this channel. Ahead of the suppression below, because the copy holds the source, not what was
+            // put in its place here.
+            for (const auto &tapped : this->_tappedInputs) {
+                if (const auto input = tapped.lock()) {
+                    MxlTap::putSourceCue(input->getInputParameters().getMxlTap(), data);
+                }
+            }
+
             // With ad insertion set to suppress, the break window carries no markers downstream:
             // the content has already been replaced here, and a downstream splicer must not
             // replace it again. Default is PASSTHROUGH, which leaves this loop as it was.
@@ -1378,6 +1391,7 @@ class transcoder::Channel::Pimpl {
 
         InputList                                                         _inputs;
         std::vector<std::pair<std::shared_ptr<Output>, OutputParameters>> _outputs;
+        std::vector<std::weak_ptr<Input>> _tappedInputs;   // every input added; one without a data flow in its mxlTap takes nothing
 
         std::shared_ptr<Input> _currentInput;
 

@@ -60,6 +60,10 @@ namespace {
     std::mutex       g_ownersGuard;
     std::set<std::string> g_owners;
 
+    // The video taps that write a data flow, by "<domain>|<flow id>": how an input's own cues find theirs.
+    std::mutex g_cueTapsGuard;
+    std::map<std::string, transcoder::MxlTap *> g_cueTaps;
+
     // Domains whose abandoned flows have been cleaned up by this process. The clean-up runs the first time a tap
     // is made for a domain, before this process writes anything there, so it cannot meet a writer of its own that
     // is half made (see MxlRegistry). The GStreamer plugin does the same whenever an mxlsink or mxlsrc starts, so
@@ -214,9 +218,22 @@ transcoder::MxlTap::MxlTap(const MxlTapParameters &parameters, Kind kind, const 
     }, new std::shared_ptr<Watch>(this->_watch), +[](gpointer data) {
         delete static_cast<std::shared_ptr<Watch> *>(data);
     });
+
+    if (! this->_dataOwner.empty()) {
+        std::lock_guard lock(g_cueTapsGuard);
+
+        g_cueTaps[this->_dataOwner] = this;
+    }
 }
 
 transcoder::MxlTap::~MxlTap() {
+    if (! this->_dataOwner.empty()) {
+        // First of all: once this is done no cue can be on its way into the tap.
+        std::lock_guard lock(g_cueTapsGuard);
+
+        g_cueTaps.erase(this->_dataOwner);
+    }
+
     {
         std::lock_guard lock(this->_watch->guard);
         this->_watch->tap = nullptr;
@@ -245,6 +262,20 @@ transcoder::MxlTap::~MxlTap() {
 
     if (! this->_dataOwner.empty()) {
         g_owners.erase(this->_dataOwner);
+    }
+}
+
+void transcoder::MxlTap::putSourceCue(const MxlTapParameters &parameters, const Scte35Data &data) {
+    if (parameters.getDataFlowId().empty()) {
+        return;
+    }
+
+    std::lock_guard lock(g_cueTapsGuard);
+
+    const auto found = g_cueTaps.find(parameters.getDomain() + "|" + parameters.getDataFlowId());
+
+    if (found != g_cueTaps.end()) {
+        found->second->putCue(data);
     }
 }
 

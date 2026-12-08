@@ -53,6 +53,10 @@ namespace utpl {
                 // Safe to call from any thread.
                 void putCue(const Scte35Data &data);
 
+                // A cue for the data flow of an input's "mxlTap" (whose parameters these are), if a tap is writing it.
+                // Safe to call from any thread, also while taps come and go.
+                static void putSourceCue(const MxlTapParameters &parameters, const Scte35Data &data);
+
             private:
                 MxlTap(const MxlTapParameters &parameters, Kind kind, const std::string &owner, const std::string &dataOwner);
 

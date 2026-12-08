@@ -162,6 +162,20 @@ TEST(MxlCarrierQueue, ACueCountsDownToItsSpliceFrameAndThenRepeatsAFewFrames) {
     EXPECT_EQ(queue.getPending(), 0u);
 }
 
+// A cue is often sent well ahead of its splice, and a reader may begin with any frame in between (a mixer that cuts to this source).
+TEST(MxlCarrierQueue, ACueThatIsBeingCarriedStaysUntilItsSpliceHoweverLongAgoItCame) {
+    CueQueue queue;
+    queue.setRate(25, 1);
+
+    ASSERT_EQ(queue.add(section(60, 1).data(), 60, frameTime(200, 25, 1), frameTime(0, 25, 1)), CueQueue::Add::ACCEPTED);   // 8 s ahead
+
+    for (int n = 0; n <= 200; n++) {
+        ASSERT_EQ(queue.forFrame(frameTime(n, 25, 1)).size(), 1u) << "frame " << n;
+    }
+
+    EXPECT_EQ(queue.getStale(), 0u);
+}
+
 TEST(MxlCarrierQueue, EveryFrameGetsAnAnswerAndAFrameWithoutCuesGetsNone) {
     CueQueue queue;
     queue.setRate(25, 1);

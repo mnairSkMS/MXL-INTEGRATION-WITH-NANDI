@@ -107,6 +107,7 @@ namespace utpl {
                         uint64_t             splice;       // NONE: immediate
                         int                  framesLeft;   // frames still to write once the countdown is 0; -1 before
                         uint64_t             addedAt;      // NONE when not known
+                        bool                 carried = false;   // a frame has had it: it then stays until its splice
                     };
 
                     uint64_t             _period = 0;

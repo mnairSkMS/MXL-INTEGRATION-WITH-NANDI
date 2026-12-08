@@ -1,0 +1,350 @@
+From 0af9eaa4f16eed158d6d3f09a331aa87c50e8e64 Mon Sep 17 00:00:00 2001
+From: mnairSkMS <309693688+mnairSkMS@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:03:07 +0530
+Subject: [PATCH] fix(mxl): MXL Output takes the cue grain of the picture the
+ mixer composed
+
+Inputs that arrive late are composed into later programme frames, so the grain stamped with a frame's time is not that of the picture in it, and no grain was found. The block now asks the compositor, from samples-selected, which picture of the input on air it took for each frame, and warns when it finds no data of an input that has a data flow.
+---
+ backend/src/blocks/builtin/mxl/cues.rs | 248 +++++++++++++++++++++++--
+ 1 file changed, 236 insertions(+), 12 deletions(-)
+
+diff --git a/backend/src/blocks/builtin/mxl/cues.rs b/backend/src/blocks/builtin/mxl/cues.rs
+index 035ae521..4f040ae7 100644
+--- a/backend/src/blocks/builtin/mxl/cues.rs
++++ b/backend/src/blocks/builtin/mxl/cues.rs
+@@ -9,6 +9,11 @@
+ //! time counted inside it still counts to the same picture. Nothing here parses
+ //! the packets.
+ //!
++//! Which picture a programme frame shows is not the one stamped with the same
++//! time: inputs that arrive late are composed into later frames. So the block
++//! asks the mixer, from its `samples-selected` signal, which picture of the
++//! input on air it took for each frame, and writes that picture's grain.
++//!
+ //! Which input is on air: the mixer's programme choice, switched at the start
+ //! of a transition; with a picture-in-picture on programme, its background
+ //! input; during fade to black, none.
+@@ -21,10 +26,14 @@ use super::{check_flow_id, string};
+ use crate::blocks::builtin::vision_mixer::overlay;
+ use crate::blocks::{live_bridge_appsrc, BlockBuildContext, BlockBuildError, BusMessageConnectFn};
+ use gstreamer as gst;
++use gstreamer::glib::translate::ToGlibPtr;
+ use gstreamer::prelude::*;
+ use gstreamer_app as gst_app;
++use gstreamer_base as gst_base;
++use gstreamer_base::prelude::*;
++use gstreamer_video as gst_video;
+ use std::collections::{HashMap, VecDeque};
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock};
+ use strom_types::{element::ElementPadRef, FlowId, PropertyValue};
+ use tracing::{info, warn};
+@@ -39,6 +48,11 @@ const MAX_QUEUED: usize = 700;
+ const SLACK: gst::ClockTime = gst::ClockTime::from_mseconds(2);
+ /// A source's delay when the list gives none, as `delay_ms` of MXL Input.
+ const DEFAULT_DELAY_MS: u64 = 500;
++/// Frames remembered between the mixer composing them and their reaching the
++/// output: far more than are on their way at any time.
++const MAX_COMPOSED: usize = 64;
++/// Frames in a row without the grain wanted before it is worth a warning.
++const MISSES_TO_WARN: u64 = 250;
+ /// `on_air` before the first frame.
+ const NOT_YET: u64 = u64::MAX;
+ /// `on_air` with no input's cues going out.
+@@ -182,6 +196,54 @@ impl Grains {
+     }
+ }
+ 
++/// For the frames the mixer has composed and the output has not seen yet: the
++/// input whose cues go out and the time of the picture taken from it.
++#[derive(Default)]
++struct Composed {
++    queue: VecDeque<(gst::ClockTime, Option<(usize, gst::ClockTime)>)>,
++}
++
++impl Composed {
++    fn push(&mut self, frame: gst::ClockTime, picture: Option<(usize, gst::ClockTime)>) {
++        self.queue.push_back((frame, picture));
++        while self.queue.len() > MAX_COMPOSED {
++            self.queue.pop_front();
++        }
++    }
++
++    /// What went into the programme frame at `at`.
++    fn take(&mut self, at: gst::ClockTime) -> Option<(usize, gst::ClockTime)> {
++        while self.queue.front().is_some_and(|(t, _)| *t + SLACK < at) {
++            self.queue.pop_front();
++        }
++        let (frame, picture) = self.queue.front()?;
++        if *frame > at + SLACK {
++            return None;
++        }
++        *picture
++    }
++}
++
++/// Running time of the picture the mixer holds on `pad` for the frame it is
++/// composing. Only to be called from the mixer's `samples-selected` signal.
++fn picture_time(pad: &gst::Pad) -> Option<gst::ClockTime> {
++    let pad = pad.downcast_ref::<gst_video::VideoAggregatorPad>()?;
++    // SAFETY: GStreamer allows this call from `samples-selected`, on the thread
++    // that emits it. The buffer stays the pad's; only its time is read.
++    let pts = unsafe {
++        let buffer =
++            gst_video::ffi::gst_video_aggregator_pad_get_current_buffer(pad.to_glib_none().0);
++        if buffer.is_null() {
++            return None;
++        }
++        gst::BufferRef::from_ptr(buffer).pts()
++    }?;
++    pad.upcast_ref::<gst_base::AggregatorPad>()
++        .segment()
++        .downcast_ref::<gst::format::Time>()?
++        .to_running_time(pts)
++}
++
+ /// The input whose cues go out, from the mixer's programme choice.
+ fn on_air(
+     fade_to_black: bool,
+@@ -207,8 +269,15 @@ struct Writer {
+     /// Programme frame period in nanoseconds; 0 until the video has caps.
+     period: AtomicU64,
+     inputs: Vec<Mutex<Grains>>,
+-    /// The input last written, for the log.
++    /// Which of `inputs` has a data flow.
++    cued: Vec<bool>,
++    composed: Mutex<Composed>,
++    /// Set once the mixer has been asked to report what it composes.
++    hooked: AtomicBool,
++    /// The input last composed, for the log.
+     on_air: AtomicU64,
++    /// Frames in a row without the grain wanted.
++    missed: AtomicU64,
+ }
+ 
+ impl Writer {
+@@ -223,15 +292,38 @@ impl Writer {
+         )
+     }
+ 
+-    /// One grain for the programme frame at running time `at`.
+-    fn write(&self, at: gst::ClockTime) {
+-        let period = gst::ClockTime::from_nseconds(self.period.load(Ordering::Relaxed));
+-        if period == gst::ClockTime::ZERO {
+-            return;
+-        }
+-        let Some(appsrc) = self.appsrc.upgrade() else {
++    /// Have the mixer report what it composes each frame from. The mixer is
++    /// another block of the same flow, found once the flow runs.
++    fn hook(self: &Arc<Self>, appsrc: &gst_app::AppSrc) {
++        let name = format!("{}:mixer", self.mixer);
++        let mixer = appsrc
++            .parent()
++            .and_then(|p| p.downcast::<gst::Bin>().ok())
++            .and_then(|bin| bin.by_name(&name))
++            .and_then(|m| m.downcast::<gst_base::Aggregator>().ok());
++        let Some(mixer) = mixer else {
++            warn!(
++                "MXL Output {}: there is no mixer '{}' in the flow; no cues are written",
++                self.block_id, name
++            );
+             return;
+         };
++        mixer.set_property("emit-signals", true);
++        let writer = Arc::downgrade(self);
++        mixer.connect_samples_selected(move |mixer, segment, pts, _, _, _| {
++            let frame = pts.and_then(|pts| {
++                segment
++                    .downcast_ref::<gst::format::Time>()?
++                    .to_running_time(pts)
++            });
++            if let (Some(writer), Some(frame)) = (writer.upgrade(), frame) {
++                writer.compose(mixer, frame);
++            }
++        });
++    }
++
++    /// The mixer is composing the programme frame at running time `frame`.
++    fn compose(&self, mixer: &gst_base::Aggregator, frame: gst::ClockTime) {
+         let input = self.current_input();
+         let shown = input.map(|i| i as u64).unwrap_or(NONE_ON_AIR);
+         if self.on_air.swap(shown, Ordering::Relaxed) != shown {
+@@ -240,9 +332,38 @@ impl Writer {
+                 self.block_id, input
+             );
+         }
+-        let bytes = input
+-            .and_then(|i| self.inputs.get(i))
+-            .and_then(|g| g.lock().unwrap_or_else(|p| p.into_inner()).at(at, period));
++        let picture = input.and_then(|i| {
++            let pad = mixer.static_pad(&format!("sink_{}", i))?;
++            picture_time(&pad).map(|t| (i, t))
++        });
++        self.composed
++            .lock()
++            .unwrap_or_else(|p| p.into_inner())
++            .push(frame, picture);
++    }
++
++    /// One grain for the programme frame at running time `at`.
++    fn write(&self, at: gst::ClockTime) {
++        let period = gst::ClockTime::from_nseconds(self.period.load(Ordering::Relaxed));
++        if period == gst::ClockTime::ZERO {
++            return;
++        }
++        let Some(appsrc) = self.appsrc.upgrade() else {
++            return;
++        };
++        let picture = self
++            .composed
++            .lock()
++            .unwrap_or_else(|p| p.into_inner())
++            .take(at);
++        let bytes = picture.and_then(|(input, shown)| {
++            self.inputs
++                .get(input)?
++                .lock()
++                .unwrap_or_else(|p| p.into_inner())
++                .at(shown, period)
++        });
++        self.count(bytes.is_some());
+ 
+         // Every frame gets a grain, empty without a cue: a flow written only
+         // when there is one lets a late reader be handed a stale grain.
+@@ -258,6 +379,25 @@ impl Writer {
+         // Flushing while the flow starts or stops; the next frame tries again.
+         let _ = appsrc.push_buffer(buffer);
+     }
++
++    /// Say when the input on air has cues and none of its grains are found: the
++    /// programme's data flow would be empty and look no different from one with
++    /// nothing to say.
++    fn count(&self, found: bool) {
++        let on_air = self.on_air.load(Ordering::Relaxed);
++        let wanted = usize::try_from(on_air)
++            .ok()
++            .and_then(|i| self.cued.get(i).copied())
++            .unwrap_or(false);
++        if found || !wanted {
++            self.missed.store(0, Ordering::Relaxed);
++        } else if self.missed.fetch_add(1, Ordering::Relaxed) + 1 == MISSES_TO_WARN {
++            warn!(
++                "MXL Output {}: no cue data of mixer input {} for the last {} programme frames; check that its data flow is written",
++                self.block_id, on_air, MISSES_TO_WARN
++            );
++        }
++    }
+ }
+ 
+ /// Take a sample of input `index`'s data flow, `delay` later.
+@@ -327,6 +467,13 @@ fn follow(video_pad: &gst::Pad, writer: &Arc<Writer>) {
+                 .to_running_time(pts)
+         });
+         if let Some(at) = at {
++            if !on_buffer.hooked.swap(true, Ordering::Relaxed) {
++                if let Some(appsrc) = on_buffer.appsrc.upgrade() {
++                    if on_buffer.cued.iter().any(|c| *c) {
++                        on_buffer.hook(&appsrc);
++                    }
++                }
++            }
+             on_buffer.write(at);
+         }
+         gst::PadProbeReturn::Ok
+@@ -368,7 +515,11 @@ pub(super) fn build(
+         flow: OnceLock::new(),
+         period: AtomicU64::new(0),
+         inputs: config.sources.iter().map(|_| Mutex::default()).collect(),
++        cued: config.sources.iter().map(Option::is_some).collect(),
++        composed: Mutex::default(),
++        hooked: AtomicBool::new(false),
+         on_air: AtomicU64::new(NOT_YET),
++        missed: AtomicU64::new(0),
+     });
+     follow(&video_pad, &writer);
+ 
+@@ -427,6 +578,79 @@ mod tests {
+         gst::ClockTime::from_mseconds(t)
+     }
+ 
++    #[test]
++    fn a_frame_gets_what_the_mixer_composed_it_from() {
++        let mut composed = Composed::default();
++        composed.push(ms(0), Some((0, ms(0))));
++        composed.push(ms(40), Some((1, ms(0))));
++        composed.push(ms(80), None);
++        composed.push(ms(120), Some((1, ms(40))));
++        assert_eq!(composed.take(ms(40)), Some((1, ms(0))));
++        assert_eq!(composed.take(ms(80)), None);
++        assert_eq!(composed.take(ms(100)), None);
++        assert_eq!(composed.take(ms(121)), Some((1, ms(40))));
++        assert_eq!(composed.take(ms(200)), None);
++    }
++
++    /// The mixer's own answer, from a real compositor: a pad offset puts the
++    /// input's pictures 80 ms later than their stamps.
++    #[test]
++    fn the_mixer_says_which_picture_it_composed() {
++        gst::init().unwrap();
++        let pipeline = gst::parse::launch(
++            "videotestsrc num-buffers=10 name=src ! video/x-raw,width=64,height=36,framerate=25/1 \
++             ! compositor name=mixer emit-signals=true ! fakesink",
++        )
++        .unwrap()
++        .downcast::<gst::Pipeline>()
++        .unwrap();
++        pipeline
++            .by_name("src")
++            .unwrap()
++            .static_pad("src")
++            .unwrap()
++            .set_offset(80_000_000);
++        let seen = Arc::new(Mutex::new(Vec::new()));
++        let into = Arc::clone(&seen);
++        pipeline
++            .by_name("mixer")
++            .unwrap()
++            .downcast::<gst_base::Aggregator>()
++            .unwrap()
++            .connect_samples_selected(move |mixer, _, pts, _, _, _| {
++                let pad = mixer.static_pad("sink_0").unwrap();
++                into.lock()
++                    .unwrap()
++                    .push((pts.unwrap(), picture_time(&pad)));
++            });
++        pipeline.set_state(gst::State::Playing).unwrap();
++        let end = pipeline.bus().unwrap().timed_pop_filtered(
++            gst::ClockTime::from_seconds(10),
++            &[gst::MessageType::Eos, gst::MessageType::Error],
++        );
++        pipeline.set_state(gst::State::Null).unwrap();
++        assert!(matches!(
++            end.as_ref().map(|m| m.view()),
++            Some(gst::MessageView::Eos(_))
++        ));
++        let seen = seen.lock().unwrap();
++        let shown: Vec<_> = seen
++            .iter()
++            .filter_map(|(t, p)| p.map(|p| (*t, p)))
++            .collect();
++        assert!(shown.len() >= 9, "composed: {:?}", seen);
++        for (frame, picture) in shown {
++            assert!(picture >= ms(80), "the offset is in the time: {}", picture);
++            assert!(picture <= frame, "frame {} shows {}", frame, picture);
++            assert!(
++                frame - picture < ms(40),
++                "frame {} shows {}",
++                frame,
++                picture
++            );
++        }
++    }
++
+     fn props(pairs: &[(&str, &str)]) -> HashMap<String, PropertyValue> {
+         pairs
+             .iter()
+-- 
+2.43.0
+

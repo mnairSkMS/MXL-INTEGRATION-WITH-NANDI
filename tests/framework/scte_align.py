@@ -71,7 +71,7 @@ def main():
     print("RESULT the source puts its %d events %.1f ms after a flash (the largest spread between them is %.1f ms)" % (len(truth), reference, values[-1] - values[0]))
 
     fails, worst, worst_inproc, compared = 0, 0.0, 0.0, 0
-    for e in sorted(mxl):
+    for e in sorted(e for e in mxl if e in truth):   # cues made along the way are not the source's to place
         d = wrap(mxl[e] - reference)
         worst = max(worst, abs(d))
         compared += 1

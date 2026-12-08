@@ -7,7 +7,7 @@
 #   tests/manual/mxl/demo-stack.sh
 #       env: SIZE (1280x720), CAM_DELAY_MS (500), STROM_GPU=1, OPENLIVE_PORT (18090), HLS_PORT (8088), SRT_PORT (9093),
 #            PRECREATE=1 makes the sources, the output and the production in OpenLive, so that Studio only has to activate it,
-#            CUES=1 carries SCTE-35 from the cameras through the mixer (needs Strom and OpenLive images with cue data; the test
+#            CUES=1 carries SCTE-35 from the cameras through the mixer (needs Nandi, Strom and OpenLive images with cue data; the test
 #            sources themselves send no cues),
 #            ENGINE_BUILD=<dir> runs the engine of a scratch build (docker/build-engine-scratch.sh) in the Nandi containers,
 #            the images as for openlive-chain.sh
