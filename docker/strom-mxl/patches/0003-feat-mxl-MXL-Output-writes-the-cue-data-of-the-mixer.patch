@@ -1,0 +1,1818 @@
+From d2e51939666adc3e572280be520630c195c3903a Mon Sep 17 00:00:00 2001
+From: mnairSkMS <309693688+mnairSkMS@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 11:05:14 +0530
+Subject: [PATCH] feat(mxl): MXL Output writes the cue data of the mixer input
+ on air
+
+With data_flow_id set, MXL Output reads the data flow of every mixer input that has one and writes, for each programme frame, the grain of the input the mixer shows there, or an empty grain. The reader pipeline and its watchdog move from the MXL Input block to reader.rs, which both blocks use.
+---
+ backend/src/blocks/builtin/mxl/cues.rs   | 512 ++++++++++++++++++++++
+ backend/src/blocks/builtin/mxl/input.rs  | 521 ++--------------------
+ backend/src/blocks/builtin/mxl/mod.rs    |   4 +
+ backend/src/blocks/builtin/mxl/output.rs |  62 ++-
+ backend/src/blocks/builtin/mxl/reader.rs | 525 +++++++++++++++++++++++
+ 5 files changed, 1126 insertions(+), 498 deletions(-)
+ create mode 100644 backend/src/blocks/builtin/mxl/cues.rs
+ create mode 100644 backend/src/blocks/builtin/mxl/reader.rs
+
+diff --git a/backend/src/blocks/builtin/mxl/cues.rs b/backend/src/blocks/builtin/mxl/cues.rs
+new file mode 100644
+index 00000000..035ae521
+--- /dev/null
++++ b/backend/src/blocks/builtin/mxl/cues.rs
+@@ -0,0 +1,512 @@
++//! SCTE-35 cue data for MXL Output: the data grains of the mixer input on air,
++//! written beside the programme's picture.
++//!
++//! A source that carries cues has an MXL data flow (SMPTE ST 291 packets in
++//! ST 2038 form), one grain per video frame, each grain describing its picture.
++//! The block reads the data flow of every mixer input that has one, and for
++//! every programme frame writes the grain of the picture the mixer shows there,
++//! bytes unchanged, or an empty grain. The grain moves with its picture, so a
++//! time counted inside it still counts to the same picture. Nothing here parses
++//! the packets.
++//!
++//! Which input is on air: the mixer's programme choice, switched at the start
++//! of a transition; with a picture-in-picture on programme, its background
++//! input; during fade to black, none.
++//!
++//! Not followed: a time offset set on a source's picture moves the picture but
++//! not its cues.
++
++use super::reader::{self, FlowReader, Readers};
++use super::{check_flow_id, string};
++use crate::blocks::builtin::vision_mixer::overlay;
++use crate::blocks::{live_bridge_appsrc, BlockBuildContext, BlockBuildError, BusMessageConnectFn};
++use gstreamer as gst;
++use gstreamer::prelude::*;
++use gstreamer_app as gst_app;
++use std::collections::{HashMap, VecDeque};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Mutex, OnceLock};
++use strom_types::{element::ElementPadRef, FlowId, PropertyValue};
++use tracing::{info, warn};
++
++/// `mxlsink` takes 4096 bytes in a data grain and stops for good when given
++/// more, which stops the whole flow; a margin is kept for its own header.
++const MAX_GRAIN_BYTES: usize = 4096 - 64;
++/// Grains kept per input: more than the longest delay at 60 frames a second.
++const MAX_QUEUED: usize = 700;
++/// How much later than a programme frame a grain may be stamped and still be
++/// that frame's: the two timestamps are rounded separately.
++const SLACK: gst::ClockTime = gst::ClockTime::from_mseconds(2);
++/// A source's delay when the list gives none, as `delay_ms` of MXL Input.
++const DEFAULT_DELAY_MS: u64 = 500;
++/// `on_air` before the first frame.
++const NOT_YET: u64 = u64::MAX;
++/// `on_air` with no input's cues going out.
++const NONE_ON_AIR: u64 = u64::MAX - 1;
++
++/// The data flow of one mixer input.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(super) struct Source {
++    flow_id: String,
++    delay: gst::ClockTime,
++}
++
++/// The block's cue properties, checked.
++#[derive(Debug, PartialEq, Eq)]
++pub(super) struct Config {
++    /// The data flow the block writes.
++    flow_id: String,
++    /// The vision mixer block whose programme choice is followed.
++    mixer: String,
++    /// By mixer input index; `None` for an input without cues.
++    sources: Vec<Option<Source>>,
++}
++
++impl Config {
++    /// The data flow the block writes.
++    pub(super) fn flow_id(&self) -> &str {
++        &self.flow_id
++    }
++}
++
++/// The cue properties of an MXL Output, or `None` when it writes no data flow.
++pub(super) fn config(
++    properties: &HashMap<String, PropertyValue>,
++    video: Option<&str>,
++    audio: Option<&str>,
++) -> Result<Option<Config>, BlockBuildError> {
++    let invalid = |m: String| BlockBuildError::InvalidProperty(format!("MXL Output: {}", m));
++    let data = string(properties, "data_flow_id");
++    let ids = string(properties, "data_source_flow_ids");
++    if data.trim().is_empty() {
++        if ids.split(',').any(|id| !id.trim().is_empty()) {
++            return Err(invalid(
++                "`data_source_flow_ids` needs a `data_flow_id` to write to".to_string(),
++            ));
++        }
++        return Ok(None);
++    }
++    let flow_id = check_flow_id(&data, "data_flow_id", "MXL Output")?;
++    let Some(video) = video else {
++        return Err(invalid(
++            "a data flow goes with a video flow, and this mode has none".to_string(),
++        ));
++    };
++    if flow_id == video || Some(flow_id.as_str()) == audio {
++        return Err(invalid(format!(
++            "the data flow needs an id of its own, '{}' is taken",
++            flow_id
++        )));
++    }
++
++    let delays = string(properties, "data_source_delays_ms");
++    let delays: Vec<&str> = delays.split(',').map(str::trim).collect();
++    let mut sources = Vec::new();
++    if !ids.trim().is_empty() {
++        for (index, id) in ids.split(',').enumerate() {
++            if id.trim().is_empty() {
++                sources.push(None);
++                continue;
++            }
++            let id = check_flow_id(id, "data_source_flow_ids", "MXL Output")?;
++            if id == flow_id {
++                return Err(invalid(
++                    "an input's data flow cannot be the one the block writes".to_string(),
++                ));
++            }
++            let delay = match delays.get(index).copied().unwrap_or("") {
++                "" => DEFAULT_DELAY_MS,
++                text => text
++                    .parse::<u64>()
++                    .ok()
++                    .filter(|ms| *ms <= 10_000)
++                    .ok_or_else(|| {
++                        invalid(format!(
++                            "`data_source_delays_ms` must hold 0 to 10000, got '{}'",
++                            text
++                        ))
++                    })?,
++            };
++            sources.push(Some(Source {
++                flow_id: id,
++                delay: gst::ClockTime::from_mseconds(delay),
++            }));
++        }
++    }
++
++    let mixer = string(properties, "mixer_block_id").trim().to_string();
++    if mixer.is_empty() && sources.iter().any(Option::is_some) {
++        return Err(invalid(
++            "`mixer_block_id` is needed to know which input is on air".to_string(),
++        ));
++    }
++    Ok(Some(Config {
++        flow_id,
++        mixer,
++        sources,
++    }))
++}
++
++/// One input's data grains, by the time they play in the flow.
++#[derive(Default)]
++struct Grains {
++    queue: VecDeque<(gst::ClockTime, Vec<u8>)>,
++}
++
++impl Grains {
++    fn push(&mut self, at: gst::ClockTime, bytes: Vec<u8>) {
++        // A reader that was restarted may hand over times already held.
++        while self.queue.back().is_some_and(|(t, _)| *t >= at) {
++            self.queue.pop_back();
++        }
++        self.queue.push_back((at, bytes));
++        while self.queue.len() > MAX_QUEUED {
++            self.queue.pop_front();
++        }
++    }
++
++    /// The grain of the picture a compositor shows in the frame at `at`: the
++    /// latest one that has started by then, unless it ended long before.
++    fn at(&mut self, at: gst::ClockTime, period: gst::ClockTime) -> Option<Vec<u8>> {
++        let limit = at + SLACK;
++        // Older grains than the one wanted are not wanted again.
++        while self.queue.len() > 1 && self.queue[1].0 <= limit {
++            self.queue.pop_front();
++        }
++        let (start, bytes) = self.queue.front()?;
++        let long_ago = gst::ClockTime::from_nseconds(period.nseconds() * 3 / 2);
++        if *start > limit || at.saturating_sub(*start) > long_ago {
++            return None;
++        }
++        Some(bytes.clone())
++    }
++}
++
++/// The input whose cues go out, from the mixer's programme choice.
++fn on_air(
++    fade_to_black: bool,
++    pip: Option<usize>,
++    pip_background: Option<usize>,
++    input: Option<usize>,
++) -> Option<usize> {
++    if fade_to_black {
++        None
++    } else if pip.is_some() {
++        pip_background
++    } else {
++        input
++    }
++}
++
++/// What the video path and the readers share.
++struct Writer {
++    block_id: String,
++    mixer: String,
++    appsrc: gst::glib::WeakRef<gst_app::AppSrc>,
++    flow: OnceLock<FlowId>,
++    /// Programme frame period in nanoseconds; 0 until the video has caps.
++    period: AtomicU64,
++    inputs: Vec<Mutex<Grains>>,
++    /// The input last written, for the log.
++    on_air: AtomicU64,
++}
++
++impl Writer {
++    fn current_input(&self) -> Option<usize> {
++        let state = overlay::get_overlay_state(self.flow.get()?, &self.mixer)?;
++        let pip = state.pgm_pip();
++        on_air(
++            state.ftb_active.load(Ordering::Relaxed),
++            pip,
++            pip.and_then(|p| state.pip_bg_input(p)),
++            state.pgm_input(),
++        )
++    }
++
++    /// One grain for the programme frame at running time `at`.
++    fn write(&self, at: gst::ClockTime) {
++        let period = gst::ClockTime::from_nseconds(self.period.load(Ordering::Relaxed));
++        if period == gst::ClockTime::ZERO {
++            return;
++        }
++        let Some(appsrc) = self.appsrc.upgrade() else {
++            return;
++        };
++        let input = self.current_input();
++        let shown = input.map(|i| i as u64).unwrap_or(NONE_ON_AIR);
++        if self.on_air.swap(shown, Ordering::Relaxed) != shown {
++            info!(
++                "MXL Output {}: cue data now follows mixer input {:?}",
++                self.block_id, input
++            );
++        }
++        let bytes = input
++            .and_then(|i| self.inputs.get(i))
++            .and_then(|g| g.lock().unwrap_or_else(|p| p.into_inner()).at(at, period));
++
++        // Every frame gets a grain, empty without a cue: a flow written only
++        // when there is one lets a late reader be handed a stale grain.
++        let mut buffer = match bytes {
++            Some(bytes) if !bytes.is_empty() => gst::Buffer::from_mut_slice(bytes),
++            _ => gst::Buffer::new(),
++        };
++        {
++            let Some(b) = buffer.get_mut() else { return };
++            b.set_pts(at);
++            b.set_duration(period);
++        }
++        // Flushing while the flow starts or stops; the next frame tries again.
++        let _ = appsrc.push_buffer(buffer);
++    }
++}
++
++/// Take a sample of input `index`'s data flow, `delay` later.
++fn keep(writer: &Writer, index: usize, delay: gst::ClockTime, sample: &gst::Sample) {
++    let Some(buffer) = sample.buffer() else {
++        return;
++    };
++    let (Some(pts), Some(grains)) = (buffer.pts(), writer.inputs.get(index)) else {
++        return;
++    };
++    let Ok(map) = buffer.map_readable() else {
++        return;
++    };
++    let bytes = if map.len() > MAX_GRAIN_BYTES {
++        warn!(
++            "MXL Output {}: a data grain of {} bytes from input {} is too large and is left out",
++            writer.block_id,
++            map.len(),
++            index
++        );
++        Vec::new()
++    } else {
++        map.as_slice().to_vec()
++    };
++    grains
++        .lock()
++        .unwrap_or_else(|p| p.into_inner())
++        .push(pts + delay, bytes);
++}
++
++/// Follow the video path: its frame rate, and one grain per frame.
++fn follow(video_pad: &gst::Pad, writer: &Arc<Writer>) {
++    let on_caps = Arc::clone(writer);
++    video_pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
++        let Some(gst::PadProbeData::Event(event)) = &info.data else {
++            return gst::PadProbeReturn::Ok;
++        };
++        let gst::EventView::Caps(caps_event) = event.view() else {
++            return gst::PadProbeReturn::Ok;
++        };
++        let fps = caps_event
++            .caps()
++            .structure(0)
++            .and_then(|s| s.get::<gst::Fraction>("framerate").ok())
++            .filter(|f| f.numer() > 0 && f.denom() > 0)
++            .unwrap_or_else(|| gst::Fraction::new(25, 1));
++        let period = gst::ClockTime::SECOND.nseconds() * fps.denom() as u64 / fps.numer() as u64;
++        on_caps.period.store(period, Ordering::Relaxed);
++        if let Some(appsrc) = on_caps.appsrc.upgrade() {
++            appsrc.set_caps(Some(
++                &gst::Caps::builder("meta/x-st-2038")
++                    .field("alignment", "frame")
++                    .field("framerate", fps)
++                    .build(),
++            ));
++        }
++        gst::PadProbeReturn::Ok
++    });
++
++    let on_buffer = Arc::clone(writer);
++    video_pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
++        let at = info.buffer().and_then(|b| b.pts()).and_then(|pts| {
++            let segment = pad.sticky_event::<gst::event::Segment>(0)?;
++            segment
++                .segment()
++                .downcast_ref::<gst::format::Time>()?
++                .to_running_time(pts)
++        });
++        if let Some(at) = at {
++            on_buffer.write(at);
++        }
++        gst::PadProbeReturn::Ok
++    });
++}
++
++/// The cue part of an MXL Output.
++pub(super) struct Parts {
++    pub elements: Vec<(String, gst::Element)>,
++    pub links: Vec<(ElementPadRef, ElementPadRef)>,
++    pub bus_message_handler: BusMessageConnectFn,
++}
++
++/// Build it. `data_sink` is the `mxlsink` of the data flow, and `video_sink`
++/// the one of the video flow: both are in the flow's pipeline, so they share
++/// one clock offset and a grain lands on its picture.
++pub(super) fn build(
++    instance_id: &str,
++    config: Config,
++    domain: &str,
++    data_sink: gst::Element,
++    video_sink: &gst::Element,
++    ctx: &BlockBuildContext,
++) -> Result<Parts, BlockBuildError> {
++    let src_id = format!("{}:cue_src", instance_id);
++    let sink_id = format!("{}:data_sink", instance_id);
++    let appsrc = live_bridge_appsrc(0)
++        .name(&src_id)
++        .leaky_type(gst_app::AppLeakyType::Downstream)
++        .build();
++    let video_pad = video_sink.static_pad("sink").ok_or_else(|| {
++        BlockBuildError::ElementCreation("MXL Output: the video sink has no pad".to_string())
++    })?;
++
++    let writer = Arc::new(Writer {
++        block_id: instance_id.to_string(),
++        mixer: config.mixer,
++        appsrc: appsrc.downgrade(),
++        flow: OnceLock::new(),
++        period: AtomicU64::new(0),
++        inputs: config.sources.iter().map(|_| Mutex::default()).collect(),
++        on_air: AtomicU64::new(NOT_YET),
++    });
++    follow(&video_pad, &writer);
++
++    let mut readers = Vec::new();
++    for (index, source) in config.sources.into_iter().enumerate() {
++        let Some(source) = source else { continue };
++        let kept = Arc::clone(&writer);
++        let delay = source.delay;
++        readers.push(FlowReader::new(
++            format!("data{}", index),
++            "data-flow-id",
++            source.flow_id,
++            appsrc.upcast_ref(),
++            Box::new(move |sample: &gst::Sample| keep(&kept, index, delay, sample)),
++        ));
++    }
++    info!(
++        "MXL Output {}: data flow {}, cues of {} mixer input(s), following {}",
++        instance_id,
++        config.flow_id,
++        readers.len(),
++        writer.mixer
++    );
++    let readers = Readers::new(
++        "MXL Output",
++        instance_id,
++        domain,
++        ctx.session_thread_config(),
++        readers,
++    );
++
++    let bus_message_handler: BusMessageConnectFn = Box::new(move |bus, flow_id, _events| {
++        let _ = writer.flow.set(flow_id);
++        reader::connect(bus, readers)
++    });
++
++    Ok(Parts {
++        links: vec![(
++            ElementPadRef::pad(&src_id, "src"),
++            ElementPadRef::pad(&sink_id, "sink"),
++        )],
++        elements: vec![(src_id, appsrc.upcast()), (sink_id, data_sink)],
++        bus_message_handler,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const V: &str = "11111111-0000-4000-8000-00000000000a";
++    const D: &str = "11111111-0000-4000-8000-0000000000f2";
++    const S: &str = "11111111-0000-4000-8000-00000000002a";
++
++    fn ms(t: u64) -> gst::ClockTime {
++        gst::ClockTime::from_mseconds(t)
++    }
++
++    fn props(pairs: &[(&str, &str)]) -> HashMap<String, PropertyValue> {
++        pairs
++            .iter()
++            .map(|(k, v)| (k.to_string(), PropertyValue::String(v.to_string())))
++            .collect()
++    }
++
++    #[test]
++    fn without_a_data_flow_there_is_nothing_to_build() {
++        assert_eq!(config(&props(&[]), Some(V), None).unwrap(), None);
++        assert!(config(&props(&[("data_source_flow_ids", S)]), Some(V), None).is_err());
++    }
++
++    #[test]
++    fn sources_keep_their_mixer_index() {
++        let ids = format!(",{}", S);
++        let got = config(
++            &props(&[
++                ("data_flow_id", D),
++                ("data_source_flow_ids", &ids),
++                ("data_source_delays_ms", ",250"),
++                ("mixer_block_id", "vm"),
++            ]),
++            Some(V),
++            None,
++        )
++        .unwrap()
++        .unwrap();
++        assert_eq!(got.sources.len(), 2);
++        assert_eq!(got.sources[0], None);
++        assert_eq!(got.sources[1].as_ref().unwrap().delay, ms(250));
++    }
++
++    #[test]
++    fn the_data_flow_is_checked() {
++        let own = |extra: &[(&str, &str)], video: Option<&str>| {
++            let mut all = vec![("data_flow_id", D)];
++            all.extend_from_slice(extra);
++            config(&props(&all), video, None)
++        };
++        assert!(own(&[], None).is_err(), "no video flow");
++        assert!(own(&[], Some(D)).is_err(), "the video flow's id");
++        assert!(own(&[("data_source_flow_ids", D)], Some(V)).is_err());
++        assert!(
++            own(&[("data_source_flow_ids", S)], Some(V)).is_err(),
++            "no mixer"
++        );
++        assert!(own(&[], Some(V)).unwrap().is_some(), "empty grains only");
++    }
++
++    #[test]
++    fn a_frame_gets_the_grain_of_the_picture_it_shows() {
++        let mut grains = Grains::default();
++        for n in 0..5u64 {
++            grains.push(ms(500 + 40 * n + 10), vec![n as u8]);
++        }
++        // Before the first grain there is nothing.
++        assert_eq!(grains.at(ms(480), ms(40)), None);
++        // A grain 10 ms after the programme's grid covers the following frame.
++        assert_eq!(grains.at(ms(560), ms(40)), Some(vec![1]));
++        assert_eq!(grains.at(ms(600), ms(40)), Some(vec![2]));
++        // The picture held for a frame keeps its grain; long after, none.
++        assert_eq!(grains.at(ms(700), ms(40)), Some(vec![4]));
++        assert_eq!(grains.at(ms(900), ms(40)), None);
++    }
++
++    #[test]
++    fn a_time_that_goes_back_replaces_what_was_held() {
++        let mut grains = Grains::default();
++        grains.push(ms(100), vec![1]);
++        grains.push(ms(140), vec![2]);
++        grains.push(ms(100), vec![3]);
++        assert_eq!(grains.at(ms(140), ms(40)), Some(vec![3]));
++    }
++
++    #[test]
++    fn the_input_on_air_follows_the_mixer() {
++        assert_eq!(on_air(false, None, None, Some(1)), Some(1));
++        assert_eq!(on_air(false, Some(0), Some(2), None), Some(2));
++        assert_eq!(on_air(false, Some(0), None, Some(1)), None);
++        assert_eq!(on_air(true, None, None, Some(1)), None);
++    }
++}
+diff --git a/backend/src/blocks/builtin/mxl/input.rs b/backend/src/blocks/builtin/mxl/input.rs
+index 289f45b5..cee130d3 100644
+--- a/backend/src/blocks/builtin/mxl/input.rs
++++ b/backend/src/blocks/builtin/mxl/input.rs
+@@ -5,17 +5,9 @@
+ //! which is the block's output. The reader pipelines run on the flow's clock
+ //! and base time, so `mxlsrc`'s timestamps (the grain's time, in running time
+ //! of its pipeline) mean the same in the flow: the video and audio of one
+-//! sender stay together, and two senders keep the timing MXL gave them.
+-//!
+-//! **Why a pipeline of its own.** An `mxlsrc` whose writer goes away neither
+-//! errors nor ends, and does not pick up a writer that takes the flow id
+-//! afterwards: it waits for ever. The block's watchdog restarts the reader
+-//! when a flow has been silent for [`STALL`], and keeps retrying every
+-//! [`RETRY`] until media comes again. Restarting a pipeline of its own never
+-//! changes the state of the flow, which keeps running (the mixer shows the
+-//! source as it shows any silent input). It also keeps `mxlsrc`'s state
+-//! changes out of the flow: in v1.1.0 it holds its lock while it pushes caps,
+-//! which can deadlock a pipeline whose pads are blocked until it plays.
++//! sender stay together, and two senders keep the timing MXL gave them. A
++//! reader whose flow falls silent is restarted (see `reader.rs`); the mixer
++//! shows the source as it shows any silent input.
+ //!
+ //! **The delay.** A grain is stamped with the time it was made, and reaches
+ //! the reader some milliseconds later (more for a writer that is behind its own
+@@ -28,34 +20,20 @@
+ //! decision for the operator, not made here.
+ 
+ use super::output::common_properties;
++use super::reader::{self, FlowReader, Readers};
+ use super::{check_domain, domain_path, domain_property, flow_ids, mode};
+ use crate::blocks::{
+     live_bridge_appsrc, BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder,
+     BusMessageConnectFn,
+ };
+-use crate::gst::SessionThreadConfig;
+ use gstreamer as gst;
+-use gstreamer::glib;
+ use gstreamer::prelude::*;
+ use gstreamer_app as gst_app;
+ use std::collections::HashMap;
+-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+-use std::sync::{Arc, Mutex, Weak};
+-use std::time::{Duration, Instant};
+ use strom_types::block::StreamMode;
+ use strom_types::{block::*, PropertyValue, *};
+-use tracing::{debug, info, warn};
++use tracing::info;
+ 
+-/// How long a flow may be silent before its reader is restarted. A 25 fps
+-/// flow misses 75 grains in it.
+-pub(super) const STALL: Duration = Duration::from_secs(3);
+-/// How often a silent flow's reader is restarted after that.
+-pub(super) const RETRY: Duration = Duration::from_secs(1);
+-/// How often the watchdog looks. Finer than [`STALL`], so a stall is found
+-/// within one poll of crossing it.
+-const POLL: Duration = Duration::from_millis(250);
+-/// How often the watchdog logs each reader's counts, at debug level.
+-const STATS_EVERY: Duration = Duration::from_secs(30);
+ /// Default of `delay_ms`. A reader behind a 1080p writer on a busy host was
+ /// measured up to 669 ms late; 500 ms covers it in all but rare stalls.
+ pub(super) const DEFAULT_DELAY_MS: i64 = 500;
+@@ -91,331 +69,6 @@ impl Kind {
+     }
+ }
+ 
+-/// What a reader's appsink callback records, for the watchdog. Atomics only:
+-/// it is written once per buffer on the streaming thread.
+-struct Activity {
+-    epoch: Instant,
+-    /// Milliseconds since `epoch` of the last buffer, or of the reader's last
+-    /// start when that is later.
+-    last_ms: AtomicU64,
+-    buffers: AtomicU64,
+-}
+-
+-impl Activity {
+-    fn new(epoch: Instant) -> Self {
+-        Self {
+-            epoch,
+-            last_ms: AtomicU64::new(0),
+-            buffers: AtomicU64::new(0),
+-        }
+-    }
+-
+-    fn now_ms(&self, now: Instant) -> u64 {
+-        now.saturating_duration_since(self.epoch).as_millis() as u64
+-    }
+-
+-    fn touch(&self, now: Instant) {
+-        self.last_ms.store(self.now_ms(now), Ordering::Relaxed);
+-        self.buffers.fetch_add(1, Ordering::Relaxed);
+-    }
+-
+-    fn idle(&self, now: Instant) -> Duration {
+-        Duration::from_millis(
+-            self.now_ms(now)
+-                .saturating_sub(self.last_ms.load(Ordering::Relaxed)),
+-        )
+-    }
+-}
+-
+-/// Watchdog bookkeeping of one reader. Only the watchdog thread changes it.
+-#[derive(Default)]
+-struct Watch {
+-    last_restart: Option<Instant>,
+-    lost_since: Option<Instant>,
+-    /// Buffer count when the reader was found silent, to tell a return.
+-    buffers_when_lost: u64,
+-    restarts: u64,
+-}
+-
+-/// What the watchdog should do with a reader now.
+-#[derive(Debug, PartialEq, Eq)]
+-enum Verdict {
+-    /// Media is coming, or the reader is still inside its grace.
+-    Fine,
+-    /// Silent for [`STALL`] or more, and [`RETRY`] has passed since the last
+-    /// restart: restart it.
+-    Restart,
+-    /// Silent, but restarted less than [`RETRY`] ago.
+-    Wait,
+-    /// Was lost, and media has come since.
+-    Back,
+-}
+-
+-fn judge(idle: Duration, watch: &Watch, buffers: u64, now: Instant) -> Verdict {
+-    if idle < STALL {
+-        if watch.lost_since.is_some() && buffers > watch.buffers_when_lost {
+-            return Verdict::Back;
+-        }
+-        return Verdict::Fine;
+-    }
+-    match watch.last_restart {
+-        Some(at) if now.saturating_duration_since(at) < RETRY => Verdict::Wait,
+-        _ => Verdict::Restart,
+-    }
+-}
+-
+-struct Reader {
+-    kind: Kind,
+-    flow_id: String,
+-    appsrc: glib::WeakRef<gst_app::AppSrc>,
+-    pipeline: Mutex<Option<gst::Pipeline>>,
+-    activity: Arc<Activity>,
+-    watch: Mutex<Watch>,
+-}
+-
+-/// The block's state. Owned by its handler on the flow's bus, which the flow
+-/// disconnects when it is torn down; dropping it stops the readers.
+-struct MxlInput {
+-    block_id: String,
+-    domain: String,
+-    delay: gst::ClockTime,
+-    readers: Vec<Reader>,
+-    main_pipeline: glib::WeakRef<gst::Pipeline>,
+-    thread_config: SessionThreadConfig,
+-    started: AtomicBool,
+-    stop: Arc<AtomicBool>,
+-}
+-
+-impl MxlInput {
+-    /// Start every reader and the watchdog, once the flow plays (the readers
+-    /// need its clock and base time). Later calls do nothing.
+-    fn start(self: &Arc<Self>) {
+-        if self.started.swap(true, Ordering::SeqCst) {
+-            return;
+-        }
+-        let now = Instant::now();
+-        for reader in &self.readers {
+-            // A reader gets a whole STALL from its first start before it is
+-            // judged. A restart does not reset this: a flow that stays silent
+-            // is retried every RETRY, not every STALL.
+-            reader
+-                .activity
+-                .last_ms
+-                .store(reader.activity.now_ms(now), Ordering::Relaxed);
+-            self.restart(reader);
+-        }
+-        let weak = Arc::downgrade(self);
+-        let stop = Arc::clone(&self.stop);
+-        let spawned = std::thread::Builder::new()
+-            .name("mxl-input-watch".to_string())
+-            .spawn(move || watchdog(weak, stop));
+-        if let Err(e) = spawned {
+-            tracing::error!(
+-                "MXL Input {}: could not start its watchdog: {}",
+-                self.block_id,
+-                e
+-            );
+-        }
+-    }
+-
+-    /// (Re)start a reader: stop its pipeline, if any, and build a new one.
+-    fn restart(&self, reader: &Reader) {
+-        if let Some(old) = reader
+-            .pipeline
+-            .lock()
+-            .unwrap_or_else(|p| p.into_inner())
+-            .take()
+-        {
+-            let _ = old.set_state(gst::State::Null);
+-        }
+-        match self.build_reader(reader) {
+-            Ok(pipeline) => {
+-                *reader.pipeline.lock().unwrap_or_else(|p| p.into_inner()) = Some(pipeline);
+-            }
+-            Err(e) => warn!(
+-                "MXL Input {}: could not start the {} reader of flow {}: {}",
+-                self.block_id,
+-                reader.kind.name(),
+-                reader.flow_id,
+-                e
+-            ),
+-        }
+-    }
+-
+-    fn build_reader(&self, reader: &Reader) -> Result<gst::Pipeline, String> {
+-        let main = self.main_pipeline.upgrade().ok_or("the flow is gone")?;
+-        let (Some(clock), Some(base)) = (main.clock(), main.base_time()) else {
+-            return Err("the flow has no clock yet".to_string());
+-        };
+-        let appsrc = reader
+-            .appsrc
+-            .upgrade()
+-            .ok_or("the block's output is gone")?;
+-
+-        let pipeline = gst::Pipeline::with_name(&format!(
+-            "mxl-input-{}-{}",
+-            self.block_id,
+-            reader.kind.name()
+-        ));
+-        let src = gst::ElementFactory::make("mxlsrc")
+-            .name(format!("mxlsrc-{}", reader.kind.name()))
+-            .property("domain", &self.domain)
+-            .property(reader.kind.flow_property(), &reader.flow_id)
+-            .build()
+-            .map_err(|e| format!("mxlsrc: {}", e))?;
+-        let sink = gst_app::AppSink::builder()
+-            .name(format!("reader-appsink-{}", reader.kind.name()))
+-            .sync(false)
+-            .enable_last_sample(false)
+-            .build();
+-        pipeline
+-            .add_many([&src, sink.upcast_ref()])
+-            .map_err(|e| e.to_string())?;
+-        src.link(&sink).map_err(|e| e.to_string())?;
+-
+-        let activity = Arc::clone(&reader.activity);
+-        let delay = self.delay;
+-        sink.set_callbacks(
+-            gst_app::AppSinkCallbacks::builder()
+-                .new_sample(move |sink| {
+-                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+-                    activity.touch(Instant::now());
+-                    forward(&sample, &appsrc, delay);
+-                    Ok(gst::FlowSuccess::Ok)
+-                })
+-                .build(),
+-        );
+-
+-        // Run on the flow's clock and base time: a running time means the same
+-        // in both pipelines. No start time, so the base time stays.
+-        pipeline.use_clock(Some(&clock));
+-        pipeline.set_start_time(gst::ClockTime::NONE);
+-        pipeline.set_base_time(base);
+-        // Its threads work for the flow, and run with the flow's priority.
+-        self.thread_config
+-            .install_on_internal_pipeline(&pipeline, &self.block_id);
+-
+-        pipeline
+-            .set_state(gst::State::Playing)
+-            .map_err(|e| format!("the reader did not start: {}", e))?;
+-        Ok(pipeline)
+-    }
+-
+-    /// One watchdog round over the readers.
+-    fn check(&self, now: Instant, stats_due: bool) {
+-        for reader in &self.readers {
+-            self.log_reader_errors(reader);
+-            let idle = reader.activity.idle(now);
+-            let buffers = reader.activity.buffers.load(Ordering::Relaxed);
+-            let mut watch = reader.watch.lock().unwrap_or_else(|p| p.into_inner());
+-            match judge(idle, &watch, buffers, now) {
+-                Verdict::Fine | Verdict::Wait => {}
+-                Verdict::Back => {
+-                    let lost = watch
+-                        .lost_since
+-                        .take()
+-                        .map(|t| now.saturating_duration_since(t))
+-                        .unwrap_or_default();
+-                    info!(
+-                        "MXL Input {}: {} flow {} is back after {:.1} s ({} reattach(es))",
+-                        self.block_id,
+-                        reader.kind.name(),
+-                        reader.flow_id,
+-                        lost.as_secs_f64(),
+-                        watch.restarts
+-                    );
+-                    watch.restarts = 0;
+-                }
+-                Verdict::Restart => {
+-                    if watch.lost_since.is_none() {
+-                        watch.lost_since = Some(now - idle);
+-                        watch.buffers_when_lost = buffers;
+-                        let message = format!(
+-                            "MXL Input {}: no {} from flow {} in {} for {:.1} s; reattaching until it returns",
+-                            self.block_id,
+-                            reader.kind.name(),
+-                            reader.flow_id,
+-                            self.domain,
+-                            idle.as_secs_f64()
+-                        );
+-                        warn!("{}", message);
+-                        if let Some(appsrc) = reader.appsrc.upgrade() {
+-                            gst::element_warning!(
+-                                appsrc,
+-                                gst::StreamError::Failed,
+-                                ("{}", message)
+-                            );
+-                        }
+-                    } else {
+-                        debug!(
+-                            "MXL Input {}: {} flow {} still silent ({:.1} s), reattaching",
+-                            self.block_id,
+-                            reader.kind.name(),
+-                            reader.flow_id,
+-                            idle.as_secs_f64()
+-                        );
+-                    }
+-                    watch.last_restart = Some(now);
+-                    watch.restarts += 1;
+-                    drop(watch);
+-                    self.restart(reader);
+-                }
+-            }
+-            if stats_due {
+-                debug!(
+-                    "MXL Input {}: {} flow {}: {} buffers, last {} ms ago",
+-                    self.block_id,
+-                    reader.kind.name(),
+-                    reader.flow_id,
+-                    buffers,
+-                    idle.as_millis()
+-                );
+-            }
+-        }
+-    }
+-
+-    /// Log what a reader pipeline posted as an error. The watchdog restarts a
+-    /// reader that has stopped either way; this says why.
+-    fn log_reader_errors(&self, reader: &Reader) {
+-        let bus = reader
+-            .pipeline
+-            .lock()
+-            .unwrap_or_else(|p| p.into_inner())
+-            .as_ref()
+-            .and_then(|p| p.bus());
+-        let Some(bus) = bus else { return };
+-        while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
+-            if let gst::MessageView::Error(err) = msg.view() {
+-                warn!(
+-                    "MXL Input {}: {} reader of flow {} failed: {} ({:?})",
+-                    self.block_id,
+-                    reader.kind.name(),
+-                    reader.flow_id,
+-                    err.error(),
+-                    err.debug()
+-                );
+-            }
+-        }
+-    }
+-}
+-
+-impl Drop for MxlInput {
+-    fn drop(&mut self) {
+-        self.stop.store(true, Ordering::SeqCst);
+-        for reader in &self.readers {
+-            if let Some(p) = reader
+-                .pipeline
+-                .lock()
+-                .unwrap_or_else(|p| p.into_inner())
+-                .take()
+-            {
+-                let _ = p.set_state(gst::State::Null);
+-            }
+-        }
+-        debug!("MXL Input {}: readers stopped", self.block_id);
+-    }
+-}
+-
+ /// Push one sample into the block's appsrc, `delay` later. A buffer without
+ /// a timestamp is dropped: `mxlsrc` stamps every grain, and an unstamped
+ /// buffer fails a muxer downstream and the whole flow with it.
+@@ -442,36 +95,6 @@ fn forward(sample: &gst::Sample, appsrc: &gst_app::AppSrc, delay: gst::ClockTime
+     let _ = appsrc.push_sample(&builder.build());
+ }
+ 
+-/// Runs until the block's state is dropped or `stop` is set.
+-fn watchdog(state: Weak<MxlInput>, stop: Arc<AtomicBool>) {
+-    let mut last_stats = Instant::now();
+-    loop {
+-        std::thread::sleep(POLL);
+-        if stop.load(Ordering::SeqCst) {
+-            return;
+-        }
+-        let Some(state) = state.upgrade() else { return };
+-        let now = Instant::now();
+-        let stats_due = now.saturating_duration_since(last_stats) >= STATS_EVERY;
+-        if stats_due {
+-            last_stats = now;
+-        }
+-        state.check(now, stats_due);
+-    }
+-}
+-
+-/// The main pipeline an element is in.
+-fn pipeline_of(element: &gst::Element) -> Option<gst::Pipeline> {
+-    let mut current: Option<gst::Object> = Some(element.clone().upcast());
+-    while let Some(obj) = current {
+-        if let Ok(pipeline) = obj.clone().downcast::<gst::Pipeline>() {
+-            return Some(pipeline);
+-        }
+-        current = obj.parent();
+-    }
+-    None
+-}
+-
+ fn delay_ms(properties: &HashMap<String, PropertyValue>) -> Result<u64, BlockBuildError> {
+     let value = match properties.get("delay_ms") {
+         Some(PropertyValue::Int(i)) => *i,
+@@ -547,10 +170,9 @@ impl BlockBuilder for MxlInputBuilder {
+         let (video_flow, audio_flow) = flow_ids(properties, mode, "MXL Input")?;
+         let delay = gst::ClockTime::from_mseconds(delay_ms(properties)?);
+ 
+-        let epoch = Instant::now();
+         let mut elements: Vec<(String, gst::Element)> = Vec::new();
+         let mut readers = Vec::new();
+-        for (kind, flow) in [(Kind::Video, video_flow), (Kind::Audio, audio_flow)] {
++        for (kind, flow) in [(Kind::Video, &video_flow), (Kind::Audio, &audio_flow)] {
+             let Some(flow_id) = flow else { continue };
+             let id = format!("{}:{}", instance_id, kind.element());
+             // Leaks the oldest media when the flow cannot keep up: a live
+@@ -564,47 +186,40 @@ impl BlockBuilder for MxlInputBuilder {
+                 .name(&id)
+                 .leaky_type(gst_app::AppLeakyType::Downstream)
+                 .build();
+-            readers.push(Reader {
+-                kind,
+-                flow_id,
+-                appsrc: appsrc.downgrade(),
+-                pipeline: Mutex::new(None),
+-                activity: Arc::new(Activity::new(epoch)),
+-                watch: Mutex::new(Watch::default()),
+-            });
++            let weak = appsrc.downgrade();
++            readers.push(FlowReader::new(
++                kind.name(),
++                kind.flow_property(),
++                flow_id.clone(),
++                appsrc.upcast_ref(),
++                Box::new(move |sample: &gst::Sample| {
++                    if let Some(appsrc) = weak.upgrade() {
++                        forward(sample, &appsrc, delay);
++                    }
++                }),
++            ));
+             elements.push((id, appsrc.upcast()));
+         }
+ 
+-        let state = Arc::new(MxlInput {
+-            block_id: instance_id.to_string(),
+-            domain: domain.clone(),
+-            delay,
++        let readers = Readers::new(
++            "MXL Input",
++            instance_id,
++            &domain,
++            ctx.session_thread_config(),
+             readers,
+-            main_pipeline: glib::WeakRef::new(),
+-            thread_config: ctx.session_thread_config(),
+-            started: AtomicBool::new(false),
+-            stop: Arc::new(AtomicBool::new(false)),
+-        });
++        );
+ 
+         info!(
+             "MXL Input {}: domain={}, video flow={:?}, audio flow={:?}, delay={} ms",
+             instance_id,
+             domain,
+-            state
+-                .readers
+-                .iter()
+-                .find(|r| r.kind == Kind::Video)
+-                .map(|r| &r.flow_id),
+-            state
+-                .readers
+-                .iter()
+-                .find(|r| r.kind == Kind::Audio)
+-                .map(|r| &r.flow_id),
++            video_flow,
++            audio_flow,
+             delay.mseconds()
+         );
+ 
+         let bus_message_handler: BusMessageConnectFn =
+-            Box::new(move |bus, _flow_id, _events| connect(bus, state));
++            Box::new(move |bus, _flow_id, _events| reader::connect(bus, readers));
+ 
+         Ok(BlockBuildResult {
+             elements,
+@@ -615,37 +230,6 @@ impl BlockBuilder for MxlInputBuilder {
+     }
+ }
+ 
+-/// Called when the flow's bus is connected: find the flow's pipeline, and
+-/// start the readers when it plays. The handler owns the state, so the state
+-/// lives as long as the flow keeps the handler connected.
+-fn connect(bus: &gst::Bus, state: Arc<MxlInput>) -> glib::SignalHandlerId {
+-    if let Some(appsrc) = state.readers.iter().find_map(|r| r.appsrc.upgrade()) {
+-        if let Some(pipeline) = pipeline_of(appsrc.upcast_ref()) {
+-            state.main_pipeline.set(Some(&pipeline));
+-        }
+-    }
+-    bus.connect_message(Some("state-changed"), move |_bus, msg| {
+-        let gst::MessageView::StateChanged(change) = msg.view() else {
+-            return;
+-        };
+-        if change.current() != gst::State::Playing
+-            || !msg.src().is_some_and(|s| s.is::<gst::Pipeline>())
+-            || state.started.load(Ordering::SeqCst)
+-        {
+-            return;
+-        }
+-        // Starting a reader sets a pipeline's state, which must not hold up
+-        // the context this message is dispatched on.
+-        let state = Arc::clone(&state);
+-        let spawned = std::thread::Builder::new()
+-            .name("mxl-input-start".to_string())
+-            .spawn(move || state.start());
+-        if let Err(e) = spawned {
+-            tracing::error!("MXL Input: could not spawn its start thread: {}", e);
+-        }
+-    })
+-}
+-
+ pub(super) fn definition() -> BlockDefinition {
+     let mut exposed_properties = common_properties("read from");
+     exposed_properties.push(ExposedProperty {
+@@ -687,57 +271,6 @@ pub(super) fn definition() -> BlockDefinition {
+ mod tests {
+     use super::*;
+ 
+-    fn at(start: Instant, ms: u64) -> Instant {
+-        start + Duration::from_millis(ms)
+-    }
+-
+-    #[test]
+-    fn a_reader_is_restarted_after_the_stall_and_then_every_retry() {
+-        let t0 = Instant::now();
+-        let mut watch = Watch::default();
+-        assert_eq!(
+-            judge(Duration::from_millis(2900), &watch, 10, at(t0, 0)),
+-            Verdict::Fine
+-        );
+-        assert_eq!(judge(STALL, &watch, 10, at(t0, 0)), Verdict::Restart);
+-        watch.last_restart = Some(at(t0, 0));
+-        watch.lost_since = Some(at(t0, 0));
+-        watch.buffers_when_lost = 10;
+-        // A reader that stays silent after a restart is retried every RETRY
+-        // (idle keeps counting from its last buffer).
+-        assert_eq!(judge(STALL + RETRY, &watch, 10, at(t0, 500)), Verdict::Wait);
+-        assert_eq!(
+-            judge(STALL + RETRY, &watch, 10, at(t0, 1000)),
+-            Verdict::Restart
+-        );
+-    }
+-
+-    #[test]
+-    fn a_lost_reader_is_back_only_once_media_has_come() {
+-        let t0 = Instant::now();
+-        let watch = Watch {
+-            last_restart: Some(t0),
+-            lost_since: Some(t0),
+-            buffers_when_lost: 10,
+-            restarts: 1,
+-        };
+-        // Silent since the restart: still being retried, not back.
+-        assert_eq!(judge(STALL, &watch, 10, at(t0, 1000)), Verdict::Restart);
+-        assert_eq!(
+-            judge(Duration::from_millis(40), &watch, 11, at(t0, 200)),
+-            Verdict::Back
+-        );
+-    }
+-
+-    #[test]
+-    fn idle_counts_from_the_last_buffer() {
+-        let t0 = Instant::now();
+-        let activity = Activity::new(t0);
+-        activity.touch(at(t0, 1000));
+-        assert_eq!(activity.idle(at(t0, 4000)), Duration::from_secs(3));
+-        assert_eq!(activity.buffers.load(Ordering::Relaxed), 1);
+-    }
+-
+     #[test]
+     fn forwarded_samples_are_shifted_by_the_delay_and_unstamped_ones_dropped() {
+         gst::init().unwrap();
+diff --git a/backend/src/blocks/builtin/mxl/mod.rs b/backend/src/blocks/builtin/mxl/mod.rs
+index 9ae82286..de7f803e 100644
+--- a/backend/src/blocks/builtin/mxl/mod.rs
++++ b/backend/src/blocks/builtin/mxl/mod.rs
+@@ -7,12 +7,16 @@
+ //!
+ //! - `input`: MXL Input, one reader pipeline per flow, fed into the flow.
+ //! - `output`: MXL Output, a writer per stream, in the flow.
++//! - `cues`: the SCTE-35 data flow MXL Output can write for the input on air.
++//! - `reader`: the reader pipeline of one flow, and its watchdog.
+ //!
+ //! Both blocks are hidden from the palette when the plugin is missing, and
+ //! refuse a domain that is not on the allowlist (`STROM_MXL_DOMAINS`).
+ 
++mod cues;
+ mod input;
+ mod output;
++mod reader;
+ 
+ pub use input::MxlInputBuilder;
+ pub use output::MxlOutputBuilder;
+diff --git a/backend/src/blocks/builtin/mxl/output.rs b/backend/src/blocks/builtin/mxl/output.rs
+index 0ddb5b82..5339a1a5 100644
+--- a/backend/src/blocks/builtin/mxl/output.rs
++++ b/backend/src/blocks/builtin/mxl/output.rs
+@@ -16,6 +16,9 @@
+ //!   ended is refused, and `mxlsink` turns that into an error of the whole
+ //!   flow. A live `audiomixer` can start with two such buffers.
+ //!
++//! With `data_flow_id` the block also writes a data flow: the SCTE-35 cue
++//! grains of the mixer input on air (see `cues.rs`).
++//!
+ //! An MXL writer does not wait for its readers: a reader that stalls or dies
+ //! loses grains from the ring, and the writer goes on. So the sink cannot hold
+ //! up the flow on a reader's account, and there is no queue in front of it
+@@ -23,7 +26,9 @@
+ //! network). `async=false`, as the NDI output: a flow whose upstream has no
+ //! frame yet must still reach PLAYING.
+ 
+-use super::{check_domain, domain_path, domain_property, flow_ids, mode, mode_enum_values, string};
++use super::{
++    check_domain, cues, domain_path, domain_property, flow_ids, mode, mode_enum_values, string,
++};
+ use crate::blocks::{BlockBuildContext, BlockBuildError, BlockBuildResult, BlockBuilder};
+ use crate::gst::download_front;
+ use gstreamer as gst;
+@@ -123,12 +128,14 @@ impl BlockBuilder for MxlOutputBuilder {
+         &self,
+         instance_id: &str,
+         properties: &HashMap<String, PropertyValue>,
+-        _ctx: &BlockBuildContext,
++        ctx: &BlockBuildContext,
+     ) -> Result<BlockBuildResult, BlockBuildError> {
+         let mode = mode(properties);
+         let domain = domain_path(&check_domain(&domain_property(properties), "MXL Output")?);
+         let (video_flow, audio_flow) = flow_ids(properties, mode, "MXL Output")?;
+         let label = string(properties, "label");
++        let cue_config = cues::config(properties, video_flow.as_deref(), audio_flow.as_deref())?;
++        let mut video_sink = None;
+ 
+         let mut elements: Vec<(String, gst::Element)> = Vec::new();
+         let mut links = Vec::new();
+@@ -151,7 +158,9 @@ impl BlockBuilder for MxlOutputBuilder {
+             elements.push((input_id, front.front));
+             elements.push((convert_id, front.convert));
+             elements.push((caps_id.clone(), capsfilter(&caps_id, VIDEO_CAPS)?));
+-            elements.push((sink_id.clone(), sink(&sink_id, flow, &domain, &label)?));
++            let written = sink(&sink_id, flow, &domain, &label)?;
++            video_sink = Some(written.clone());
++            elements.push((sink_id.clone(), written));
+         }
+ 
+         if let Some(flow) = &audio_flow {
+@@ -186,6 +195,21 @@ impl BlockBuilder for MxlOutputBuilder {
+             elements.push((sink_id.clone(), sink(&sink_id, flow, &domain, &label)?));
+         }
+ 
++        // `cues::config` refuses a data flow without a video flow.
++        let mut bus_message_handler = None;
++        if let (Some(config), Some(video_sink)) = (cue_config, &video_sink) {
++            let data_sink = sink(
++                &format!("{}:data_sink", instance_id),
++                config.flow_id(),
++                &domain,
++                &label,
++            )?;
++            let parts = cues::build(instance_id, config, &domain, data_sink, video_sink, ctx)?;
++            elements.extend(parts.elements);
++            links.extend(parts.links);
++            bus_message_handler = Some(parts.bus_message_handler);
++        }
++
+         info!(
+             "MXL Output {}: domain={}, video flow={:?}, audio flow={:?}",
+             instance_id, domain, video_flow, audio_flow
+@@ -194,7 +218,7 @@ impl BlockBuilder for MxlOutputBuilder {
+         Ok(BlockBuildResult {
+             elements,
+             internal_links: links,
+-            bus_message_handler: None,
++            bus_message_handler,
+             pad_properties: HashMap::new(),
+         })
+     }
+@@ -272,6 +296,36 @@ pub(super) fn definition() -> BlockDefinition {
+         PropertyType::String,
+         PropertyValue::String(String::new()),
+     ));
++    for (name, label, description) in [
++        (
++            "data_flow_id",
++            "Data Flow ID",
++            "MXL flow id (UUID) for the SCTE-35 cue data of the input on air. Empty = no data flow. Needs video.",
++        ),
++        (
++            "data_source_flow_ids",
++            "Input Data Flow IDs",
++            "Each mixer input's data flow id, comma separated in input order; leave a place empty for an input without cues.",
++        ),
++        (
++            "data_source_delays_ms",
++            "Input Data Delays (ms)",
++            "Comma separated in input order, as `delay_ms` of that input's MXL Input. Empty = 500.",
++        ),
++        (
++            "mixer_block_id",
++            "Vision Mixer Block",
++            "Id of the vision mixer block whose programme choice the cues follow.",
++        ),
++    ] {
++        exposed_properties.push(property(
++            name,
++            label,
++            description,
++            PropertyType::String,
++            PropertyValue::String(String::new()),
++        ));
++    }
+     BlockDefinition {
+         id: "builtin.mxl_output".to_string(),
+         name: "MXL Output".to_string(),
+diff --git a/backend/src/blocks/builtin/mxl/reader.rs b/backend/src/blocks/builtin/mxl/reader.rs
+new file mode 100644
+index 00000000..dbc15bb1
+--- /dev/null
++++ b/backend/src/blocks/builtin/mxl/reader.rs
+@@ -0,0 +1,525 @@
++//! One reader pipeline per MXL flow, restarted when the flow falls silent.
++//! Used by MXL Input for media, and by MXL Output for the cue data of the
++//! mixer's inputs.
++//!
++//! **Why a pipeline of its own.** An `mxlsrc` whose writer goes away neither
++//! errors nor ends, and does not pick up a writer that takes the flow id
++//! afterwards: it waits for ever. The watchdog restarts the reader when a flow
++//! has been silent for [`STALL`], and keeps retrying every [`RETRY`] until
++//! media comes again. Restarting a pipeline of its own never changes the state
++//! of the flow, which keeps running. It also keeps `mxlsrc`'s state changes out
++//! of the flow: in v1.1.0 it holds its lock while it pushes caps, which can
++//! deadlock a pipeline whose pads are blocked until it plays.
++//!
++//! The reader pipelines run on the flow's clock and base time, so `mxlsrc`'s
++//! timestamps (the grain's time, in running time of its pipeline) mean the
++//! same in the flow.
++
++use crate::gst::SessionThreadConfig;
++use gstreamer as gst;
++use gstreamer::glib;
++use gstreamer::prelude::*;
++use gstreamer_app as gst_app;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Arc, Mutex, Weak};
++use std::time::{Duration, Instant};
++use tracing::{debug, info, warn};
++
++/// How long a flow may be silent before its reader is restarted. A 25 fps
++/// flow misses 75 grains in it.
++pub(super) const STALL: Duration = Duration::from_secs(3);
++/// How often a silent flow's reader is restarted after that.
++pub(super) const RETRY: Duration = Duration::from_secs(1);
++/// How often the watchdog looks. Finer than [`STALL`], so a stall is found
++/// within one poll of crossing it.
++const POLL: Duration = Duration::from_millis(250);
++/// How often the watchdog logs each reader's counts, at debug level.
++const STATS_EVERY: Duration = Duration::from_secs(30);
++
++/// What a flow's samples are handed to, on the reader's streaming thread.
++pub(super) type OnSample = Box<dyn Fn(&gst::Sample) + Send + Sync>;
++
++/// What a reader's appsink callback records, for the watchdog. Atomics only:
++/// it is written once per buffer on the streaming thread.
++struct Activity {
++    epoch: Instant,
++    /// Milliseconds since `epoch` of the last buffer, or of the reader's last
++    /// start when that is later.
++    last_ms: AtomicU64,
++    buffers: AtomicU64,
++}
++
++impl Activity {
++    fn new(epoch: Instant) -> Self {
++        Self {
++            epoch,
++            last_ms: AtomicU64::new(0),
++            buffers: AtomicU64::new(0),
++        }
++    }
++
++    fn now_ms(&self, now: Instant) -> u64 {
++        now.saturating_duration_since(self.epoch).as_millis() as u64
++    }
++
++    fn touch(&self, now: Instant) {
++        self.last_ms.store(self.now_ms(now), Ordering::Relaxed);
++        self.buffers.fetch_add(1, Ordering::Relaxed);
++    }
++
++    fn idle(&self, now: Instant) -> Duration {
++        Duration::from_millis(
++            self.now_ms(now)
++                .saturating_sub(self.last_ms.load(Ordering::Relaxed)),
++        )
++    }
++}
++
++/// Watchdog bookkeeping of one reader. Only the watchdog thread changes it.
++#[derive(Default)]
++struct Watch {
++    last_restart: Option<Instant>,
++    lost_since: Option<Instant>,
++    /// Buffer count when the reader was found silent, to tell a return.
++    buffers_when_lost: u64,
++    restarts: u64,
++}
++
++/// What the watchdog should do with a reader now.
++#[derive(Debug, PartialEq, Eq)]
++enum Verdict {
++    /// Media is coming, or the reader is still inside its grace.
++    Fine,
++    /// Silent for [`STALL`] or more, and [`RETRY`] has passed since the last
++    /// restart: restart it.
++    Restart,
++    /// Silent, but restarted less than [`RETRY`] ago.
++    Wait,
++    /// Was lost, and media has come since.
++    Back,
++}
++
++fn judge(idle: Duration, watch: &Watch, buffers: u64, now: Instant) -> Verdict {
++    if idle < STALL {
++        if watch.lost_since.is_some() && buffers > watch.buffers_when_lost {
++            return Verdict::Back;
++        }
++        return Verdict::Fine;
++    }
++    match watch.last_restart {
++        Some(at) if now.saturating_duration_since(at) < RETRY => Verdict::Wait,
++        _ => Verdict::Restart,
++    }
++}
++
++/// The reader of one flow.
++pub(super) struct FlowReader {
++    /// "video", "audio", "data0": for logs and element names.
++    name: String,
++    /// The `mxlsrc` property that takes this flow's id.
++    flow_property: &'static str,
++    flow_id: String,
++    /// The block's element the samples end up in. Warnings are posted from it,
++    /// and the flow's pipeline is found through it.
++    owner: glib::WeakRef<gst::Element>,
++    on_sample: Arc<OnSample>,
++    pipeline: Mutex<Option<gst::Pipeline>>,
++    activity: Arc<Activity>,
++    watch: Mutex<Watch>,
++}
++
++impl FlowReader {
++    pub(super) fn new(
++        name: impl Into<String>,
++        flow_property: &'static str,
++        flow_id: String,
++        owner: &gst::Element,
++        on_sample: OnSample,
++    ) -> Self {
++        Self {
++            name: name.into(),
++            flow_property,
++            flow_id,
++            owner: owner.downgrade(),
++            on_sample: Arc::new(on_sample),
++            pipeline: Mutex::new(None),
++            activity: Arc::new(Activity::new(Instant::now())),
++            watch: Mutex::new(Watch::default()),
++        }
++    }
++}
++
++/// The readers of one block. Owned by the block's handler on the flow's bus,
++/// which the flow disconnects when it is torn down; dropping it stops them.
++pub(super) struct Readers {
++    /// "MXL Input" or "MXL Output", for logs.
++    block: &'static str,
++    block_id: String,
++    domain: String,
++    readers: Vec<FlowReader>,
++    main_pipeline: glib::WeakRef<gst::Pipeline>,
++    thread_config: SessionThreadConfig,
++    started: AtomicBool,
++    stop: Arc<AtomicBool>,
++}
++
++impl Readers {
++    pub(super) fn new(
++        block: &'static str,
++        block_id: &str,
++        domain: &str,
++        thread_config: SessionThreadConfig,
++        readers: Vec<FlowReader>,
++    ) -> Arc<Self> {
++        Arc::new(Self {
++            block,
++            block_id: block_id.to_string(),
++            domain: domain.to_string(),
++            readers,
++            main_pipeline: glib::WeakRef::new(),
++            thread_config,
++            started: AtomicBool::new(false),
++            stop: Arc::new(AtomicBool::new(false)),
++        })
++    }
++
++    /// Start every reader and the watchdog, once the flow plays (the readers
++    /// need its clock and base time). Later calls do nothing.
++    fn start(self: &Arc<Self>) {
++        if self.started.swap(true, Ordering::SeqCst) {
++            return;
++        }
++        let now = Instant::now();
++        for reader in &self.readers {
++            // A reader gets a whole STALL from its first start before it is
++            // judged. A restart does not reset this: a flow that stays silent
++            // is retried every RETRY, not every STALL.
++            reader
++                .activity
++                .last_ms
++                .store(reader.activity.now_ms(now), Ordering::Relaxed);
++            self.restart(reader);
++        }
++        let weak = Arc::downgrade(self);
++        let stop = Arc::clone(&self.stop);
++        let spawned = std::thread::Builder::new()
++            .name("mxl-watch".to_string())
++            .spawn(move || watchdog(weak, stop));
++        if let Err(e) = spawned {
++            tracing::error!(
++                "{} {}: could not start its watchdog: {}",
++                self.block,
++                self.block_id,
++                e
++            );
++        }
++    }
++
++    /// (Re)start a reader: stop its pipeline, if any, and build a new one.
++    fn restart(&self, reader: &FlowReader) {
++        if let Some(old) = reader
++            .pipeline
++            .lock()
++            .unwrap_or_else(|p| p.into_inner())
++            .take()
++        {
++            let _ = old.set_state(gst::State::Null);
++        }
++        match self.build_reader(reader) {
++            Ok(pipeline) => {
++                *reader.pipeline.lock().unwrap_or_else(|p| p.into_inner()) = Some(pipeline);
++            }
++            Err(e) => warn!(
++                "{} {}: could not start the {} reader of flow {}: {}",
++                self.block, self.block_id, reader.name, reader.flow_id, e
++            ),
++        }
++    }
++
++    fn build_reader(&self, reader: &FlowReader) -> Result<gst::Pipeline, String> {
++        let main = self.main_pipeline.upgrade().ok_or("the flow is gone")?;
++        let (Some(clock), Some(base)) = (main.clock(), main.base_time()) else {
++            return Err("the flow has no clock yet".to_string());
++        };
++        if reader.owner.upgrade().is_none() {
++            return Err("the block's element is gone".to_string());
++        }
++
++        let pipeline =
++            gst::Pipeline::with_name(&format!("mxl-reader-{}-{}", self.block_id, reader.name));
++        let src = gst::ElementFactory::make("mxlsrc")
++            .name(format!("mxlsrc-{}", reader.name))
++            .property("domain", &self.domain)
++            .property(reader.flow_property, &reader.flow_id)
++            .build()
++            .map_err(|e| format!("mxlsrc: {}", e))?;
++        let sink = gst_app::AppSink::builder()
++            .name(format!("reader-appsink-{}", reader.name))
++            .sync(false)
++            .enable_last_sample(false)
++            .build();
++        pipeline
++            .add_many([&src, sink.upcast_ref()])
++            .map_err(|e| e.to_string())?;
++        src.link(&sink).map_err(|e| e.to_string())?;
++
++        let activity = Arc::clone(&reader.activity);
++        let on_sample = Arc::clone(&reader.on_sample);
++        sink.set_callbacks(
++            gst_app::AppSinkCallbacks::builder()
++                .new_sample(move |sink| {
++                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
++                    activity.touch(Instant::now());
++                    (*on_sample)(&sample);
++                    Ok(gst::FlowSuccess::Ok)
++                })
++                .build(),
++        );
++
++        // Run on the flow's clock and base time: a running time means the same
++        // in both pipelines. No start time, so the base time stays.
++        pipeline.use_clock(Some(&clock));
++        pipeline.set_start_time(gst::ClockTime::NONE);
++        pipeline.set_base_time(base);
++        // Its threads work for the flow, and run with the flow's priority.
++        self.thread_config
++            .install_on_internal_pipeline(&pipeline, &self.block_id);
++
++        pipeline
++            .set_state(gst::State::Playing)
++            .map_err(|e| format!("the reader did not start: {}", e))?;
++        Ok(pipeline)
++    }
++
++    /// One watchdog round over the readers.
++    fn check(&self, now: Instant, stats_due: bool) {
++        for reader in &self.readers {
++            self.log_reader_errors(reader);
++            let idle = reader.activity.idle(now);
++            let buffers = reader.activity.buffers.load(Ordering::Relaxed);
++            let mut watch = reader.watch.lock().unwrap_or_else(|p| p.into_inner());
++            match judge(idle, &watch, buffers, now) {
++                Verdict::Fine | Verdict::Wait => {}
++                Verdict::Back => {
++                    let lost = watch
++                        .lost_since
++                        .take()
++                        .map(|t| now.saturating_duration_since(t))
++                        .unwrap_or_default();
++                    info!(
++                        "{} {}: {} flow {} is back after {:.1} s ({} reattach(es))",
++                        self.block,
++                        self.block_id,
++                        reader.name,
++                        reader.flow_id,
++                        lost.as_secs_f64(),
++                        watch.restarts
++                    );
++                    watch.restarts = 0;
++                }
++                Verdict::Restart => {
++                    if watch.lost_since.is_none() {
++                        watch.lost_since = Some(now - idle);
++                        watch.buffers_when_lost = buffers;
++                        let message = format!(
++                            "{} {}: no {} from flow {} in {} for {:.1} s; reattaching until it returns",
++                            self.block,
++                            self.block_id,
++                            reader.name,
++                            reader.flow_id,
++                            self.domain,
++                            idle.as_secs_f64()
++                        );
++                        warn!("{}", message);
++                        if let Some(owner) = reader.owner.upgrade() {
++                            gst::element_warning!(owner, gst::StreamError::Failed, ("{}", message));
++                        }
++                    } else {
++                        debug!(
++                            "{} {}: {} flow {} still silent ({:.1} s), reattaching",
++                            self.block,
++                            self.block_id,
++                            reader.name,
++                            reader.flow_id,
++                            idle.as_secs_f64()
++                        );
++                    }
++                    watch.last_restart = Some(now);
++                    watch.restarts += 1;
++                    drop(watch);
++                    self.restart(reader);
++                }
++            }
++            if stats_due {
++                debug!(
++                    "{} {}: {} flow {}: {} buffers, last {} ms ago",
++                    self.block,
++                    self.block_id,
++                    reader.name,
++                    reader.flow_id,
++                    buffers,
++                    idle.as_millis()
++                );
++            }
++        }
++    }
++
++    /// Log what a reader pipeline posted as an error. The watchdog restarts a
++    /// reader that has stopped either way; this says why.
++    fn log_reader_errors(&self, reader: &FlowReader) {
++        let bus = reader
++            .pipeline
++            .lock()
++            .unwrap_or_else(|p| p.into_inner())
++            .as_ref()
++            .and_then(|p| p.bus());
++        let Some(bus) = bus else { return };
++        while let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error]) {
++            if let gst::MessageView::Error(err) = msg.view() {
++                warn!(
++                    "{} {}: {} reader of flow {} failed: {} ({:?})",
++                    self.block,
++                    self.block_id,
++                    reader.name,
++                    reader.flow_id,
++                    err.error(),
++                    err.debug()
++                );
++            }
++        }
++    }
++}
++
++impl Drop for Readers {
++    fn drop(&mut self) {
++        self.stop.store(true, Ordering::SeqCst);
++        for reader in &self.readers {
++            if let Some(p) = reader
++                .pipeline
++                .lock()
++                .unwrap_or_else(|p| p.into_inner())
++                .take()
++            {
++                let _ = p.set_state(gst::State::Null);
++            }
++        }
++        debug!("{} {}: readers stopped", self.block, self.block_id);
++    }
++}
++
++/// Runs until the block's state is dropped or `stop` is set.
++fn watchdog(state: Weak<Readers>, stop: Arc<AtomicBool>) {
++    let mut last_stats = Instant::now();
++    loop {
++        std::thread::sleep(POLL);
++        if stop.load(Ordering::SeqCst) {
++            return;
++        }
++        let Some(state) = state.upgrade() else { return };
++        let now = Instant::now();
++        let stats_due = now.saturating_duration_since(last_stats) >= STATS_EVERY;
++        if stats_due {
++            last_stats = now;
++        }
++        state.check(now, stats_due);
++    }
++}
++
++/// The main pipeline an element is in.
++fn pipeline_of(element: &gst::Element) -> Option<gst::Pipeline> {
++    let mut current: Option<gst::Object> = Some(element.clone().upcast());
++    while let Some(obj) = current {
++        if let Ok(pipeline) = obj.clone().downcast::<gst::Pipeline>() {
++            return Some(pipeline);
++        }
++        current = obj.parent();
++    }
++    None
++}
++
++/// Called when the flow's bus is connected: find the flow's pipeline, and
++/// start the readers when it plays. The handler owns the state, so the state
++/// lives as long as the flow keeps the handler connected.
++pub(super) fn connect(bus: &gst::Bus, state: Arc<Readers>) -> glib::SignalHandlerId {
++    if let Some(owner) = state.readers.iter().find_map(|r| r.owner.upgrade()) {
++        if let Some(pipeline) = pipeline_of(&owner) {
++            state.main_pipeline.set(Some(&pipeline));
++        }
++    }
++    bus.connect_message(Some("state-changed"), move |_bus, msg| {
++        let gst::MessageView::StateChanged(change) = msg.view() else {
++            return;
++        };
++        if change.current() != gst::State::Playing
++            || !msg.src().is_some_and(|s| s.is::<gst::Pipeline>())
++            || state.started.load(Ordering::SeqCst)
++        {
++            return;
++        }
++        // Starting a reader sets a pipeline's state, which must not hold up
++        // the context this message is dispatched on.
++        let state = Arc::clone(&state);
++        let spawned = std::thread::Builder::new()
++            .name("mxl-reader-start".to_string())
++            .spawn(move || state.start());
++        if let Err(e) = spawned {
++            tracing::error!("MXL: could not spawn a reader start thread: {}", e);
++        }
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn at(start: Instant, ms: u64) -> Instant {
++        start + Duration::from_millis(ms)
++    }
++
++    #[test]
++    fn a_reader_is_restarted_after_the_stall_and_then_every_retry() {
++        let t0 = Instant::now();
++        let mut watch = Watch::default();
++        assert_eq!(
++            judge(Duration::from_millis(2900), &watch, 10, at(t0, 0)),
++            Verdict::Fine
++        );
++        assert_eq!(judge(STALL, &watch, 10, at(t0, 0)), Verdict::Restart);
++        watch.last_restart = Some(at(t0, 0));
++        watch.lost_since = Some(at(t0, 0));
++        watch.buffers_when_lost = 10;
++        // A reader that stays silent after a restart is retried every RETRY
++        // (idle keeps counting from its last buffer).
++        assert_eq!(judge(STALL + RETRY, &watch, 10, at(t0, 500)), Verdict::Wait);
++        assert_eq!(
++            judge(STALL + RETRY, &watch, 10, at(t0, 1000)),
++            Verdict::Restart
++        );
++    }
++
++    #[test]
++    fn a_lost_reader_is_back_only_once_media_has_come() {
++        let t0 = Instant::now();
++        let watch = Watch {
++            last_restart: Some(t0),
++            lost_since: Some(t0),
++            buffers_when_lost: 10,
++            restarts: 1,
++        };
++        // Silent since the restart: still being retried, not back.
++        assert_eq!(judge(STALL, &watch, 10, at(t0, 1000)), Verdict::Restart);
++        assert_eq!(
++            judge(Duration::from_millis(40), &watch, 11, at(t0, 200)),
++            Verdict::Back
++        );
++    }
++
++    #[test]
++    fn idle_counts_from_the_last_buffer() {
++        let t0 = Instant::now();
++        let activity = Activity::new(t0);
++        activity.touch(at(t0, 1000));
++        assert_eq!(activity.idle(at(t0, 4000)), Duration::from_secs(3));
++        assert_eq!(activity.buffers.load(Ordering::Relaxed), 1);
++    }
++}
+-- 
+2.43.0
+

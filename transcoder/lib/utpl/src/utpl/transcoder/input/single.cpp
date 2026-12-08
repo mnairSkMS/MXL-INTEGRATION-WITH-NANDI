@@ -2083,12 +2083,16 @@ void transcoder::SingleInput::_createMxlFlows(pipeline::BinPtr &srcBin, const st
                 }
 
                 for (const auto &cue : cues) {
+                    // The splice, on the channel's time: the grain's, and the frames the writer counted to it. A section with no splice
+                    // time (splice_null, an immediate splice) is passed with the acquisition time, as the transport stream path does.
+                    const GstClockTime splice = plays + (GstClockTime) std::max<int32_t>(cue.countdown, 0) * GST_MSECOND;
+
                     bool fresh;
 
                     {
                         std::lock_guard lock(reader.guard);
 
-                        fresh = reader.dedupe.isNew(plays, cue.section);
+                        fresh = reader.dedupe.isNew(plays, cue.section, splice);
 
                         (fresh ? reader.cues : reader.repeats)++;
                     }
@@ -2096,10 +2100,6 @@ void transcoder::SingleInput::_createMxlFlows(pipeline::BinPtr &srcBin, const st
                     if (! fresh || cue.section.size() < 14) {
                         continue;
                     }
-
-                    // The splice, on the channel's time: the grain's, and the frames the writer counted to it. A section with no splice
-                    // time (splice_null, an immediate splice) is passed with the acquisition time, as the transport stream path does.
-                    const GstClockTime splice = plays + (GstClockTime) std::max<int32_t>(cue.countdown, 0) * GST_MSECOND;
 
                     ScteDataCallback callback;
 

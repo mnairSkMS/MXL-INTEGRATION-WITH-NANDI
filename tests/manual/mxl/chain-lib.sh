@@ -1,16 +1,23 @@
 # The Nandi side of the chain, shared by openlive-chain.sh and demo-stack.sh: two camera channels (a live H.264/AAC source over
 # UDP into a channel whose input is tapped into MXL) and the programme channel (MXL input -> HLS in two renditions, DASH and SRT).
+# With SCTE-35 data flows (camera_config's fourth argument, PGM_CUE) a camera publishes through an output of type "mxl" instead of
+# the tap, which cannot carry cues, and the programme channel reads the programme's data flow.
 # Source it after setting NANDI, ENGINE_MOUNT, ENGINE_BIN, ENGINE_LIBS, OUT (a world-writable directory), VOL, LICENCE, SIZE,
 # CAM_A, CAM_B, AUD_A, AUD_B, PGM, PGM_AUD, CONTAINERS and the functions fail, ok and note. The caller starts the cameras.
 
 LOGGER='"application": { "logger": { "transcoder": { "level": "log", "console": { "enable": true, "colors": false, "stderr": false } } } }'
-camera_config() {  # camera_config <name> <video flow> <audio flow>
+camera_config() {  # camera_config <name> <video flow> <audio flow> [data flow]
+    local version=1.4.2 tap mxl_output=""
+    tap=", \"mxlTap\": { \"domain\": \"/run/mxl\", \"video\": { \"flowId\": \"$2\" }, \"audio\": { \"flowId\": \"$3\", \"channels\": 2 } }"
+    if [ -n "${4:-}" ]; then
+        version=1.5.0 tap=""
+        mxl_output="{ \"type\": \"mxl\", \"name\": \"programme\", \"mxl\": { \"domain\": \"/run/mxl\", \"video\": { \"flowId\": \"$2\", \"width\": ${SIZE%x*}, \"height\": ${SIZE#*x}, \"rate\": 25 }, \"audio\": { \"flowId\": \"$3\", \"channels\": 2 }, \"data\": { \"flowId\": \"$4\" } } },"
+    fi
     cat > "$OUT/$1.json" <<JSON
-{ "version": "1.4.2", $LOGGER,
+{ "version": "$version", $LOGGER,
   "transcoder": {
-    "inputs": [ { "transport": { "uri": "udp://127.0.0.1:2222" },
-      "mxlTap": { "domain": "/run/mxl", "video": { "flowId": "$2" }, "audio": { "flowId": "$3", "channels": 2 } } } ],
-    "outputs": [ { "transports": [ { "uri": "udp://127.0.0.1:4444" } ], "container": "mpegts", "streams": [
+    "inputs": [ { "transport": { "uri": "udp://127.0.0.1:2222" }$tap } ],
+    "outputs": [ $mxl_output { "transports": [ { "uri": "udp://127.0.0.1:4444" } ], "container": "mpegts", "streams": [
       { "type": "audio", "codec": "aac", "audio": { "rate": 48000, "channels": 2 }, "aac": { "encoder": "fdkaacenc", "properties": { "bitrate": "128000" }, "caps": {} } },
       { "type": "video", "codec": "h264", "video": { "width": 320, "height": 180 }, "h264": { "encoder": "x264enc", "properties": { "key-int-max": "50", "tune": "zerolatency", "speed-preset": "ultrafast", "bitrate": "300" }, "caps": {} } } ] } ] } }
 JSON
@@ -40,14 +47,18 @@ chain_sources() {
         VIDEO_B="color=c=blue:s=$SIZE:r=25" ;;
     esac
 }
-camera() {  # camera <a|b>
+camera() {  # camera <a|b>; with CUE_FEED set, its source is the file $OUT/cue-<a|b>.ts (cues on PID 500) instead of ffmpeg's
     local video audio name="cam-$1-$$"
     if [ "$1" = a ]; then video=$VIDEO_A audio=$AUDIO_A; else video=$VIDEO_B audio=$AUDIO_B; fi
     docker run -d --name "$name" --user 1000:1000 --memory=1g --memory-swap=1g -v "$VOL:/run/mxl" -v "$OUT:/work:ro" \
         -v "$LICENCE:/lic/offline.lic:ro" "${ENGINE_MOUNT[@]}" -e ENGINE_BIN="$ENGINE_BIN" -e VIDEO="$video" -e AUDIO="$audio" \
-        -e CFG="/work/cam-$1.json" --entrypoint bash "$NANDI" -c '
+        -e CFG="/work/cam-$1.json" -e CUE_TS="${CUE_FEED:+/work/cue-$1.ts}" --entrypoint bash "$NANDI" -c '
+        if [ -n "$CUE_TS" ]; then   # packet by packet: ffmpeg would re-wrap the SCTE-35 sections and lose them
+            tsp -I file "$CUE_TS" -P regulate --pcr-synchronous -O ip --packet-burst 7 127.0.0.1:2222 &
+        else
         ffmpeg -nostdin -v error -re -f lavfi -i "$VIDEO" -re -f lavfi -i "$AUDIO" -c:v libx264 -preset veryfast -tune zerolatency \
             -g 25 -b:v 3M -pix_fmt yuv420p -c:a aac -b:a 256k -f mpegts "udp://127.0.0.1:2222?pkt_size=1316" &
+        fi
         mkdir -p /tmp/db && : > /tmp/db/e.sqlite
         [ -d /engine ] && export LD_LIBRARY_PATH='"$ENGINE_LIBS"'
         exec $ENGINE_BIN -c "$CFG" -l /lic/offline.lic -b /tmp/db/e.sqlite' > /dev/null || exit 1
@@ -56,6 +67,8 @@ camera() {  # camera <a|b>
 
 # programme_config: $OUT/programme.json (SRT_BIND, 127.0.0.1 by default, is the address of the SRT listener)
 programme_config() {
+local cue=""
+[ -n "${PGM_CUE:-}" ] && cue=", \"data\": { \"flowId\": \"$PGM_CUE\" }"
 x264() {  # x264 <width> <height> <kbit/s>
     echo "{ \"type\": \"video\", \"codec\": \"h264\", \"video\": { \"width\": $1, \"height\": $2, \"rate\": 25, \"format\": \"I420\" }, \"h264\": { \"encoder\": \"x264enc\", \"properties\": { \"key-int-max\": \"50\", \"tune\": \"zerolatency\", \"speed-preset\": \"veryfast\", \"bitrate\": \"$3\" }, \"caps\": { \"profile\": \"main\" } } }"
 }
@@ -65,7 +78,7 @@ link() { echo "{ \"type\": \"link\", \"link\": { \"type\": \"output\", \"output\
 cat > "$OUT/programme.json" <<JSON
 { "version": "1.5.0", $LOGGER,
   "transcoder": {
-    "inputs": [ { "transport": { "uri": "mxl:///run/mxl", "mxl": { "video": { "flowId": "$PGM" }, "audio": { "flowId": "$PGM_AUD" } } } } ],
+    "inputs": [ { "transport": { "uri": "mxl:///run/mxl", "mxl": { "video": { "flowId": "$PGM" }, "audio": { "flowId": "$PGM_AUD" }$cue } } } ],
     "outputs": [
       { "name": "hls-hi", "type": "single", "container": "mpegts", $SCTE, "streams": [ $(x264 1280 720 3000), $AAC ] },
       { "name": "hls-lo", "type": "single", "container": "mpegts", $SCTE, "streams": [ $(x264 640 360 800), $AAC ] },

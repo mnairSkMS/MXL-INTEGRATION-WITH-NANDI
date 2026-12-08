@@ -423,10 +423,14 @@ std::vector<Cue> CueQueue::forFrame(uint64_t frameRunningTime) {
     return out;
 }
 
-bool Deduper::isNew(uint64_t time, const std::vector<uint8_t> &section) {
-    // Forget what has not been seen for longer than the window.
+bool Deduper::isNew(uint64_t time, const std::vector<uint8_t> &section, uint64_t splice) {
+    // Forget what has not been seen for longer than the window, once its splice is that long past too.
     for (auto it = this->_seen.begin(); it != this->_seen.end();) {
-        if (time > it->second && time - it->second > this->_window) {
+        const Seen &seen = it->second;
+        const bool  gone = time > seen.lastSeen && time - seen.lastSeen > this->_window;
+        const bool  past = seen.splice == NONE || (time > seen.splice && time - seen.splice > this->_window);
+
+        if (gone && past) {
             it = this->_seen.erase(it);
 
         } else {
@@ -438,12 +442,27 @@ bool Deduper::isNew(uint64_t time, const std::vector<uint8_t> &section) {
     auto found = this->_seen.find(key);
 
     if (found != this->_seen.end()) {
-        found->second = time;
+        Seen      &seen    = found->second;
+        const bool missing = time > seen.lastSeen && time - seen.lastSeen > this->_window;
+        bool       other   = false;   // after a gap, a different splice time: the same bytes sent again
 
-        return false;
+        // An entry that was missing and is still here is here for its splice, so `seen.splice` is set.
+        if (missing && splice != NONE) {
+            const uint64_t apart = splice > seen.splice ? splice - seen.splice : seen.splice - splice;
+
+            other = apart > SAME_SPLICE_NS;
+        }
+
+        seen.lastSeen = time;
+
+        if (other) {
+            seen.splice = splice;
+        }
+
+        return other;
     }
 
-    this->_seen[key] = time;
+    this->_seen[key] = Seen{time, splice};
 
     return true;
 }

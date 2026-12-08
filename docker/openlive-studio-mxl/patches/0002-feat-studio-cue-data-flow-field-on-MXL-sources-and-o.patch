@@ -1,0 +1,224 @@
+From 86ff118ebdfd0c8132aed2a09fab9fb8881778d4 Mon Sep 17 00:00:00 2001
+From: mnairSkMS <309693688+mnairSkMS@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 11:05:14 +0530
+Subject: [PATCH] feat(studio): cue data flow field on MXL sources and outputs
+
+---
+ src/components/ui/MxlFlowFields.tsx           | 14 +++++++++-----
+ src/lib/api.ts                                |  2 ++
+ src/lib/mxl.test.ts                           | 19 +++++++++++++++++--
+ src/lib/mxl.ts                                | 17 ++++++++++++++---
+ src/pages/SetupPage/OutputsPanel.mxl.test.tsx |  6 ++++--
+ 5 files changed, 46 insertions(+), 12 deletions(-)
+
+diff --git a/src/components/ui/MxlFlowFields.tsx b/src/components/ui/MxlFlowFields.tsx
+index d2dc3b2..0a85fef 100644
+--- a/src/components/ui/MxlFlowFields.tsx
++++ b/src/components/ui/MxlFlowFields.tsx
+@@ -55,8 +55,8 @@ export function MxlFlowFields({ kind, value, onChange, error, disabled }: Props)
+     : loaded && loaded.flows.length === 0 && isSource ? 'No flows are on the host yet. Start the camera channels first, or type the flow ids.'
+     : null
+ 
+-  function flowField(which: 'video' | 'audio') {
+-    const field = which === 'video' ? 'videoFlowId' : 'audioFlowId'
++  function flowField(which: 'video' | 'audio' | 'data') {
++    const field = `${which}FlowId` as const
+     const id = value[field]
+     const options = flowsOfKind(loaded, which)
+     const hint = isSource ? flowHint(loaded, id, which) : null
+@@ -64,8 +64,10 @@ export function MxlFlowFields({ kind, value, onChange, error, disabled }: Props)
+     return (
+       <div>
+         <label className={labelCls} htmlFor={inputId}>
+-          {which === 'video' ? 'Video flow' : 'Audio flow'}
+-          <span className="normal-case opacity-60"> (flow id, a UUID)</span>
++          {which === 'video' ? 'Video flow' : which === 'audio' ? 'Audio flow' : 'Cue data flow'}
++          <span className="normal-case opacity-60">
++            {which === 'data' ? ' (SCTE-35, optional)' : ' (flow id, a UUID)'}
++          </span>
+         </label>
+         <div className="flex gap-2">
+           <input
+@@ -109,6 +111,7 @@ export function MxlFlowFields({ kind, value, onChange, error, disabled }: Props)
+     <div className="flex flex-col gap-3">
+       {flowField('video')}
+       {flowField('audio')}
++      {flowField('data')}
+       <div>
+         <label className={labelCls} htmlFor={`mxl-${kind}-domain`}>
+           Domain <span className="normal-case opacity-60">(optional; the default domain when empty)</span>
+@@ -149,7 +152,8 @@ export function MxlFlowFields({ kind, value, onChange, error, disabled }: Props)
+       {note && <p className="text-xs text-[--color-text-muted]">{note}</p>}
+       {!isSource && (
+         <p className="text-xs text-[--color-text-muted] opacity-70">
+-          The programme picture is written to the video flow and the main mix to the audio flow, both raw. Only one output may write a flow, and a flow
++          The programme picture is written to the video flow and the main mix to the audio flow, both raw. A cue data flow gets the SCTE-35 cues of the
++          source on air. Only one output may write a flow, and a flow
+           another writer already holds is refused when the production is activated. Changing the flows needs the production to be off air.
+         </p>
+       )}
+diff --git a/src/lib/api.ts b/src/lib/api.ts
+index d0093ed..55a1c66 100644
+--- a/src/lib/api.ts
++++ b/src/lib/api.ts
+@@ -84,6 +84,8 @@ export type StreamType = 'srt' | 'efp' | 'whip' | 'test1' | 'test2' | 'html' | '
+ export interface MxlFlows {
+   videoFlowId?: string
+   audioFlowId?: string
++  /** A data flow carrying SCTE-35 cues beside the video; needs `videoFlowId`. */
++  dataFlowId?: string
+   /** Domain directory on the Strom host; absent means Strom's default. */
+   domain?: string
+ }
+diff --git a/src/lib/mxl.test.ts b/src/lib/mxl.test.ts
+index a397870..027f9a6 100644
+--- a/src/lib/mxl.test.ts
++++ b/src/lib/mxl.test.ts
+@@ -50,7 +50,7 @@ describe('parseSourceFlows', () => {
+     expect(r).toEqual({ ok: true, value: { videoFlowId: V } })
+   })
+   it('keeps the domain and the delay when given, and a delay of 0', () => {
+-    const r = parseSourceFlows({ videoFlowId: V, audioFlowId: A, domain: ' /run/mxl ', delayMs: '0' })
++    const r = parseSourceFlows({ ...emptyMxlForm, videoFlowId: V, audioFlowId: A, domain: ' /run/mxl ', delayMs: '0' })
+     expect(r).toEqual({ ok: true, value: { videoFlowId: V, audioFlowId: A, domain: '/run/mxl', delayMs: 0 } })
+   })
+   it('refuses an id that is not a UUID, naming the flow', () => {
+@@ -83,7 +83,7 @@ describe('parseOutputFlows', () => {
+ describe('mxlFormFrom', () => {
+   it('fills the form from the stored flows and back again', () => {
+     const form = mxlFormFrom({ videoFlowId: V, audioFlowId: A, domain: '/run/mxl', delayMs: 200 })
+-    expect(form).toEqual({ videoFlowId: V, audioFlowId: A, domain: '/run/mxl', delayMs: '200' })
++    expect(form).toEqual({ videoFlowId: V, audioFlowId: A, dataFlowId: '', domain: '/run/mxl', delayMs: '200' })
+     expect(parseSourceFlows(form)).toEqual({ ok: true, value: { videoFlowId: V, audioFlowId: A, domain: '/run/mxl', delayMs: 200 } })
+   })
+   it('is empty for no flows', () => {
+@@ -147,3 +147,18 @@ describe('the flow list', () => {
+     expect(flowHint({ configured: false, available: false, flows: [] }, V, 'video')).toBeNull()
+   })
+ })
++
++describe('the cue data flow', () => {
++  const video = '1a2b3c4d-0000-4000-8000-000000000001'
++  const data = '1a2b3c4d-0000-4000-8000-000000000002'
++
++  it('is sent beside a video flow', () => {
++    const r = parseSourceFlows({ ...emptyMxlForm, videoFlowId: video, dataFlowId: data.toUpperCase() })
++    expect(r).toEqual({ ok: true, value: { videoFlowId: video, dataFlowId: data } })
++  })
++
++  it('needs a video flow and an id of its own', () => {
++    expect(parseSourceFlows({ ...emptyMxlForm, audioFlowId: video, dataFlowId: data })).toMatchObject({ ok: false })
++    expect(parseSourceFlows({ ...emptyMxlForm, videoFlowId: video, dataFlowId: video })).toMatchObject({ ok: false })
++  })
++})
+diff --git a/src/lib/mxl.ts b/src/lib/mxl.ts
+index d7ef6d5..ed1d05d 100644
+--- a/src/lib/mxl.ts
++++ b/src/lib/mxl.ts
+@@ -23,17 +23,19 @@ export function newFlowId(): string {
+ export interface MxlFormValues {
+   videoFlowId: string
+   audioFlowId: string
++  dataFlowId: string
+   domain: string
+   /** Sources only; ignored for outputs. */
+   delayMs: string
+ }
+ 
+-export const emptyMxlForm: MxlFormValues = { videoFlowId: '', audioFlowId: '', domain: '', delayMs: '' }
++export const emptyMxlForm: MxlFormValues = { videoFlowId: '', audioFlowId: '', dataFlowId: '', domain: '', delayMs: '' }
+ 
+ export function mxlFormFrom(mxl: MxlSourceSettings | undefined): MxlFormValues {
+   return {
+     videoFlowId: mxl?.videoFlowId ?? '',
+     audioFlowId: mxl?.audioFlowId ?? '',
++    dataFlowId: mxl?.dataFlowId ?? '',
+     domain: mxl?.domain ?? '',
+     delayMs: mxl?.delayMs !== undefined ? String(mxl.delayMs) : '',
+   }
+@@ -44,6 +46,7 @@ export type MxlParse<T> = { ok: true; value: T } | { ok: false; error: string }
+ function flowsFrom(form: MxlFormValues): MxlParse<MxlFlows> {
+   const video = form.videoFlowId.trim()
+   const audio = form.audioFlowId.trim()
++  const data = form.dataFlowId.trim()
+   const domain = form.domain.trim()
+   if (!video && !audio) return { ok: false, error: 'Enter a video flow id, an audio flow id, or both.' }
+   if (video && !isFlowId(video)) return { ok: false, error: 'The video flow id must be a UUID.' }
+@@ -51,12 +54,18 @@ function flowsFrom(form: MxlFormValues): MxlParse<MxlFlows> {
+   if (video && audio && video.toLowerCase() === audio.toLowerCase()) {
+     return { ok: false, error: 'The video and audio flows must be different.' }
+   }
++  if (data && !isFlowId(data)) return { ok: false, error: 'The cue data flow id must be a UUID.' }
++  if (data && !video) return { ok: false, error: 'A cue data flow needs a video flow.' }
++  if (data && [video, audio].some((id) => id.toLowerCase() === data.toLowerCase())) {
++    return { ok: false, error: 'The cue data flow must be different from the video and audio flows.' }
++  }
+   if (domain && !domain.startsWith('/')) return { ok: false, error: 'The domain must be an absolute path, such as /run/mxl.' }
+   return {
+     ok: true,
+     value: {
+       ...(video ? { videoFlowId: video.toLowerCase() } : {}),
+       ...(audio ? { audioFlowId: audio.toLowerCase() } : {}),
++      ...(data ? { dataFlowId: data.toLowerCase() } : {}),
+       ...(domain ? { domain } : {}),
+     },
+   }
+@@ -91,6 +100,7 @@ export function mxlSummary(mxl: MxlFlows | undefined): string {
+   const parts: string[] = []
+   if (mxl.videoFlowId) parts.push(`video ${shortFlowId(mxl.videoFlowId)}`)
+   if (mxl.audioFlowId) parts.push(`audio ${shortFlowId(mxl.audioFlowId)}`)
++  if (mxl.dataFlowId) parts.push(`cues ${shortFlowId(mxl.dataFlowId)}`)
+   return parts.join(' · ')
+ }
+ 
+@@ -100,11 +110,12 @@ export function mxlTitle(mxl: MxlFlows | undefined): string {
+   const lines: string[] = []
+   if (mxl.videoFlowId) lines.push(`Video flow ${mxl.videoFlowId}`)
+   if (mxl.audioFlowId) lines.push(`Audio flow ${mxl.audioFlowId}`)
++  if (mxl.dataFlowId) lines.push(`Cue data flow ${mxl.dataFlowId}`)
+   return lines.join('\n')
+ }
+ 
+ /** The listed flows of one kind, for a picker. Flows whose format the registry did not say are kept. */
+-export function flowsOfKind(listing: MxlFlowListing | null, kind: 'video' | 'audio'): MxlFlowInfo[] {
++export function flowsOfKind(listing: MxlFlowListing | null, kind: 'video' | 'audio' | 'data'): MxlFlowInfo[] {
+   if (!listing || !listing.configured || !listing.available) return []
+   return listing.flows.filter((f) => !f.format || f.format === kind)
+ }
+@@ -135,7 +146,7 @@ export function findFlow(listing: MxlFlowListing | null, id: string): MxlFlowInf
+  * What a flow id says about the flow, shown under the field. `null` when
+  * nothing useful can be said (no id yet, or no registry to ask).
+  */
+-export function flowHint(listing: MxlFlowListing | null, id: string, kind: 'video' | 'audio'): string | null {
++export function flowHint(listing: MxlFlowListing | null, id: string, kind: 'video' | 'audio' | 'data'): string | null {
+   const value = id.trim()
+   if (!value || !listing || !listing.configured || !listing.available) return null
+   if (!isFlowId(value)) return null
+diff --git a/src/pages/SetupPage/OutputsPanel.mxl.test.tsx b/src/pages/SetupPage/OutputsPanel.mxl.test.tsx
+index 7aa34ed..894731d 100644
+--- a/src/pages/SetupPage/OutputsPanel.mxl.test.tsx
++++ b/src/pages/SetupPage/OutputsPanel.mxl.test.tsx
+@@ -75,16 +75,18 @@ describe('New MXL output', () => {
+     const create = vi.spyOn(outputsApi, 'create').mockResolvedValue({ ...PGM, id: 'out-2', name: 'Second programme' })
+     await openNewMxlDialog()
+     const buttons = screen.getAllByRole('button', { name: 'New id' })
+-    expect(buttons).toHaveLength(2)
++    expect(buttons).toHaveLength(3)
+     buttons.forEach((b) => fireEvent.click(b))
+     const video = (screen.getByLabelText(/Video flow/) as HTMLInputElement).value
+     const audio = (screen.getByLabelText(/Audio flow/) as HTMLInputElement).value
+     expect(isFlowId(video)).toBe(true)
+     expect(isFlowId(audio)).toBe(true)
+     expect(video).not.toBe(audio)
++    const cues = (screen.getByLabelText(/Cue data flow/) as HTMLInputElement).value
++    expect(isFlowId(cues)).toBe(true)
+     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+     await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
+-    expect(create.mock.calls[0]![0]).toEqual({ name: 'Second programme', outputType: 'mxl', mxl: { videoFlowId: video, audioFlowId: audio } })
++    expect(create.mock.calls[0]![0]).toEqual({ name: 'Second programme', outputType: 'mxl', mxl: { videoFlowId: video, audioFlowId: audio, dataFlowId: cues } })
+     await waitFor(() => expect(screen.queryByText('New Output')).toBeNull())
+   })
+ 
+-- 
+2.43.0
+

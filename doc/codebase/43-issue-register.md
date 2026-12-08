@@ -34,7 +34,7 @@ State as of 2026-12-05. Versions: Nandi engine 1.1.0-beta.2-skandha.3 (GStreamer
 | R14 | - | Tests | SCTE cues through MXL read -32 to +46 ms from the source; the scatter was the test source's clock | P3 | Integration | Fix validated and Committed (`worker/07`, 6 of 6) | n/a |
 | R15 | 10 | Nandi | `hls::Streamer::createSegment` and `addSegment` change shared maps without the lock | P3 | Base | Diagnosed by reading; no failure seen | no fix |
 | R16 | 11 | Nandi | HLS renditions' media sequence numbers drift apart (3 apart after 12 minutes) | P3 | Base or Integration | Unverified (not reproduced) | n/a |
-| R17 | 23 | Nandi, Strom | Camera SCTE-35 does not pass the Strom mixer, and the engine does not say so | P3 | Integration | Reproduced; no refusal exists (page 27) | n/a |
+| R17 | 23 | Nandi, Strom | Camera SCTE-35 does not pass the Strom mixer, and the engine does not say so | P3 | Integration | Reproduced; carrying it through written 2026-12-07, compiled and unit-tested 2026-12-08, not yet run through the mixer ([41](41-mxl-integration.md#camera-cues-through-the-strom-mixer)) | n/a |
 | R18 | 15, 17 | OpenLive | An MXL `healthy` means a process holds the flow; a stalled writer, or a pipeline error in Strom, still reads healthy | P3 | Integration | Reproduced | n/a |
 | R19 | 15, 17 | Nandi | A starved worker is never reported late (0 of 8 runs) | P3 | Integration | Unverified (instrumentation or expectation) | n/a |
 | R20 | - | OpenLive | A production with no client is deactivated after 300 s (`IDLE_TIMEOUT_SEC`) | P2 | Upstream | Diagnosed; deployment setting | Deferred to deployment (step 6 skipped) |
@@ -62,7 +62,7 @@ State as of 2026-12-05. Versions: Nandi engine 1.1.0-beta.2-skandha.3 (GStreamer
 | R42 | - | Strom | Memory grows with each deactivate and activate of a production: 819 MiB to 1.07 GiB over six cycles with no viewer (about 45 MiB a cycle, not level after six), flat when idle; about 430 MiB through a 30-minute rehearsal without a re-activation | P3 | Unverified origin | Reproduced (2026-12-02, one run of six cycles) | n/a |
 | R43 | - | Strom | Strom's open files climbed to its limit of 1024 (857 after about 40 minutes with the Studio page opened a few times, 1008 three minutes later) and it died with `Too many open files` (exit 133); the previews, controller and mixer stop with it, the programme channel keeps writing HLS without a live picture | P2 | Unverified origin | Reproduced once (2026-12-05); limit raised in `openlive-lib.sh`, cause not traced | n/a |
 
-**Out of scope (owner):** MXL Fabrics (step 6, skipped 2026-11-24), multi-audio output (WP6, dropped 2026-11-26), NMOS registry, mixer-aware SCTE-35 routing (a feature that needs approval).
+**Out of scope (owner):** MXL Fabrics (step 6, skipped 2026-11-24), multi-audio output (WP6, dropped 2026-11-26), NMOS registry. Mixer-aware SCTE-35 routing was approved on 2026-12-05 (R17).
 
 ## Details
 
@@ -80,7 +80,7 @@ State as of 2026-12-05. Versions: Nandi engine 1.1.0-beta.2-skandha.3 (GStreamer
 | R13 | `gstbasetsmux.c` does `section_data[4] \|= pts_adjust >> 32` and never clears the old bit | `mxl/input/14-scte-alignment` | Clear the bit in the section before it is passed on | none |
 | R15 | The renditions of a group share one streamer; other methods take `_mutex`, these two do not | Read in `output/group.cpp`, `output/sink/hls.cpp`, `hls/streamer.cpp` | Take the (recursive) mutex there, after checking the lock order; try a thread sanitizer | none |
 | R16 | Likely the shared encoder of `hls-lo` and `dash-lo` (read, not reproduced) | The chain's programme channel with repeated ad markers | Reproduce first | none |
-| R17 | The mixer does not carry SCTE-35 | Camera SCTE-35 into the chain | Say so in config validation, documentation and warnings; no advertisement policy | Owner, for any routing |
+| R17 | The mixer does not carry SCTE-35 | Camera SCTE-35 into the chain | Strom's MXL Output copies the on-air camera's data grains (approved 2026-12-05); build, test the alignment, then ship | Owner, for the builds |
 | R34 | Not known; the reason for the alone-run failures was not captured | Alone with the stand-in video, 6 runs on each engine, 1 pass on each ([23](23-testing-and-validation.md)); the full run showed 2 of 3 events | Keep the run's output on failure, then find which event is missing and why | none |
 | R43 | Not known. In a fresh stack, four reloads of the Studio page took the count from 96 to 197 at most and back to 138 a minute later, so a reload leaves no fixed number open; the earlier climb to 1008 was not reproduced | Strom's log: `File descriptor usage high: 857/1024` at 11:45 UTC, `critical: 1008/1024` from 11:48, `GLib-ERROR ... Too many open files` and exit 133 at 11:52:58 (2026-12-05, `docker logs`, `docker inspect`); the container had the default limit (no `Ulimits`) | `demo-stack.sh` and the other stacks now start Strom with `--ulimit nofile=65536:65536` (`STROM_NOFILE`); find what keeps descriptors open per Studio session (WebRTC consumers of the previews are the first thing to look at), count them with `ls /proc/1/fd` in the container | none for the limit; the cause waits for an owner decision on Strom work |
 

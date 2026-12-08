@@ -322,6 +322,33 @@ TEST(MxlCarrierDeduper, ARepeatInTheWindowIsNotNewAndALaterCopyIs) {
     EXPECT_TRUE(dedupe.isNew(2000 * MS, a));
 }
 
+TEST(MxlCarrierDeduper, APendingCueThatLeavesAndComesBackIsNotNew) {
+    Deduper dedupe(1000 * MS);
+
+    const auto a = section(60, 3);
+
+    // A splice 4 s ahead; the mixer then cuts to another camera for 2 s and back.
+    EXPECT_TRUE(dedupe.isNew(0, a, 4000 * MS));
+    EXPECT_FALSE(dedupe.isNew(40 * MS, a, 4000 * MS));
+    EXPECT_FALSE(dedupe.isNew(2040 * MS, a, 4000 * MS));
+
+    // Cut away over the splice and back in the frames that still carry it, countdown 0.
+    EXPECT_FALSE(dedupe.isNew(4120 * MS, a, 4120 * MS));
+
+    // Long after the splice the same bytes are a new cue.
+    EXPECT_TRUE(dedupe.isNew(9000 * MS, a, 13000 * MS));
+}
+
+TEST(MxlCarrierDeduper, TheSameBytesWithAnotherSpliceAfterAGapAreNew) {
+    Deduper dedupe(1000 * MS);
+
+    const auto a = section(60, 4);
+
+    EXPECT_TRUE(dedupe.isNew(0, a, 8000 * MS));
+    EXPECT_TRUE(dedupe.isNew(2000 * MS, a, 12000 * MS));
+    EXPECT_FALSE(dedupe.isNew(2040 * MS, a, 12000 * MS));
+}
+
 TEST(MxlCarrierDeduper, TheMemoryIsBounded) {
     Deduper dedupe(1000 * MS);
 

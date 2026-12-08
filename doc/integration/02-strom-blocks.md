@@ -101,6 +101,13 @@ Limit them. Without limits, `cargo test --package strom --features efp` ran 26 l
 swap. `CARGO_BUILD_JOBS=4`, `RUST_TEST_THREADS=4` and `docker run --memory=6g --memory-swap=6g` are enough; with the default test threads
 the integration binary alone reached 6 GB.
 
+## Cue data in MXL Output (2026-12-07; compiled and unit-tested 2026-12-08)
+
+MXL Output takes `data_flow_id`, `data_source_flow_ids`, `data_source_delays_ms` and `mixer_block_id`, and then writes the cue data
+of the mixer input on air (`mxl/cues.rs`). The reader pipeline and its watchdog moved from `input.rs` to `reader.rs`, which both
+blocks use; MXL Input is meant to behave as before. `cargo test --lib mxl` passes (19 of 19), clippy and `cargo fmt` are clean;
+neither block has been run in a flow since the change. Design and rules: [41](../codebase/41-mxl-integration.md#camera-cues-through-the-strom-mixer).
+
 ## Open
 
 - Not checked: whether a Strom pipeline can hit the `mxlsrc` lock deadlock that patch 010 fixes. The patch is in the image.

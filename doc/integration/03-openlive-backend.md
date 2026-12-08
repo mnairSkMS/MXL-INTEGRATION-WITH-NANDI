@@ -68,6 +68,12 @@ another programme resolution (the flow is recreated at the new size); 1080p25 wi
 programme frames with none repeated, audio unbroken; Strom 851 % CPU on the CPU compositor, 190 % with the GPU, one sample each).
 These were one-off probes and are not in the script.
 
+## Cue data flows (2026-12-07; type-checked and tested 2026-12-08)
+
+`mxl.dataFlowId` on a source and on an output; the flow generator hands MXL Output the sources' data flows by mixer pad
+(`mxlCueProperties`), and activation is refused on a Strom whose MXL Output cannot write one. Type check and all 2325 tests pass. See the
+backend's `docs/specs/mxl.md` and [41](../codebase/41-mxl-integration.md#camera-cues-through-the-strom-mixer).
+
 ## Open
 
 - Switching (CUT, fade, SET_PVW with TAKE) over MXL was run on 2026-12-01 with `openlive-chain.sh switch` ([04](04-nandi-chain.md)): clean with the GPU compositor, one run of ten with a black picture at the cuts back to camera A with the CPU compositor. With audio-follows-video on, the sound follows the picture within 0.4 s (150 ms after a cut; one run, [04](04-nandi-chain.md)).

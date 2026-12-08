@@ -117,21 +117,32 @@ namespace utpl {
 
             // Reader: a cue is delivered the first time it is seen. The writer repeats it in every grain until its splice
             // frame, so the same section arriving again within the window is a repeat. A section that has been
-            // missing for longer than the window is new again (an operator may send the same cue twice).
+            // missing for longer than the window is new again (an operator may send the same cue twice), unless it asks for
+            // the same splice as before: a mixer that copies the cues of the camera on air takes a pending cue away at a
+            // cut to another camera and brings it back at the cut back.
             class Deduper {
                 public:
                     static constexpr uint64_t DEFAULT_WINDOW_NS = 1500ULL * 1000000ULL;
+                    // Two splice times this close are the same splice (the countdown is in milliseconds, and after the splice
+                    // frame it stays 0 for a few frames, so the time worked out from it moves on a little).
+                    static constexpr uint64_t SAME_SPLICE_NS    = 500ULL * 1000000ULL;
 
                     explicit Deduper(uint64_t windowNs = DEFAULT_WINDOW_NS) : _window(windowNs) {}
 
-                    // `time` is any increasing time, in nanoseconds (the running time of the grain).
-                    bool isNew(uint64_t time, const std::vector<uint8_t> &section);
+                    // `time` is any increasing time, in nanoseconds (the running time of the grain). `splice` is when the cue
+                    // splices, on the same time, or NONE; a section is remembered until its splice has passed.
+                    bool isNew(uint64_t time, const std::vector<uint8_t> &section, uint64_t splice = NONE);
 
                     size_t size() const { return this->_seen.size(); }
 
                 private:
+                    struct Seen {
+                        uint64_t lastSeen;
+                        uint64_t splice;   // NONE when not given
+                    };
+
                     uint64_t                             _window;
-                    std::map<std::string, uint64_t>      _seen;   // section bytes -> last time seen
+                    std::map<std::string, Seen>          _seen;   // section bytes -> when seen, and its splice
             };
         }
     }

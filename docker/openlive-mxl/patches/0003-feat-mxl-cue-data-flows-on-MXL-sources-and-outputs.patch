@@ -1,0 +1,351 @@
+From df2bacc4a3fa4371b1103e863c8fa3e77e182cf5 Mon Sep 17 00:00:00 2001
+From: mnairSkMS <309693688+mnairSkMS@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 11:05:14 +0530
+Subject: [PATCH] feat(mxl): cue data flows on MXL sources and outputs
+
+mxl.dataFlowId on a source and on an output. The flow generator hands MXL Output the sources' data flows by mixer pad, and activation is refused on a Strom whose MXL Output cannot write one.
+---
+ docs/specs/mxl.md                        | 15 +++++++
+ src/__tests__/flow-generator-mxl.test.ts | 20 +++++++++
+ src/__tests__/mxl.test.ts                | 45 +++++++++++++++++++-
+ src/db/types.ts                          |  2 +
+ src/lib/flow-generator.ts                | 23 +++++++++-
+ src/lib/mxl.ts                           | 54 +++++++++++++++++++++---
+ src/routes/outputs.ts                    |  6 ++-
+ src/services/mxl-activation.ts           |  1 +
+ 8 files changed, 156 insertions(+), 10 deletions(-)
+
+diff --git a/docs/specs/mxl.md b/docs/specs/mxl.md
+index 8931804..5efbb03 100644
+--- a/docs/specs/mxl.md
++++ b/docs/specs/mxl.md
+@@ -26,6 +26,9 @@ for the other.
+ 
+ Selecting an audio stream, input recording and commentator preview are not available for `mxl` sources.
+ 
++A source may also name a `dataFlowId`: a data flow carrying SCTE-35 cues, one grain per video frame. It needs a
++`videoFlowId`. The input block does not read it; see below.
++
+ ## Outputs
+ 
+ `outputType: 'mxl'` with `mxl: { videoFlowId?, audioFlowId?, domain? }`. The video flow carries the raw programme
+@@ -41,6 +44,18 @@ have not been ruled out to do the same.
+ 
+ A change of programme resolution or frame rate needs a new activation: the writer cannot change a flow's format.
+ 
++### Cues (SCTE-35)
++
++An output may name a `dataFlowId` too. Strom then writes, for every programme frame, the data grain of the mixer input
++on air, taken from that source's `dataFlowId`; an input without one gives empty grains. The data flows must be in the
++output's domain. Activation is refused (422) on a Strom whose MXL Output cannot write a data flow.
++
++- The cues follow the incoming input from the start of a transition, the background input of a picture-in-picture, and
++  none during fade to black.
++- A cue already passed on is not taken back by a cut. A later cue from a source that is off air, such as the return from
++  a break, is not passed on.
++- A time offset set on a source moves its picture but not its cues.
++
+ ## Flow registry
+ 
+ `MXL_FLOW_REGISTRY_URL` (optional) points at a service answering `GET <url>/mxl/flows`:
+diff --git a/src/__tests__/flow-generator-mxl.test.ts b/src/__tests__/flow-generator-mxl.test.ts
+index 3e4b594..ced8c5e 100644
+--- a/src/__tests__/flow-generator-mxl.test.ts
++++ b/src/__tests__/flow-generator-mxl.test.ts
+@@ -105,6 +105,26 @@ describe('activateStromFlow — MXL', () => {
+     expect(intoPad(flow, `${output!.id}:audio_in`)).toEqual([`${result.audioMixerBlockId}:main_out`]);
+   });
+ 
++  it('gives an output with a data flow the cue sources by mixer pad', async () => {
++    const cue = '11111111-0000-4000-8000-00000000002a';
++    const pgm = '11111111-0000-4000-8000-0000000000f2';
++    mxlSource('src-cam', { videoFlowId: CAM_V, audioFlowId: CAM_A, dataFlowId: cue }, 'Cam A');
++    const strom = makeStromClient();
++    strom.blocks.list.mockResolvedValue({
++      blocks: [
++        { id: 'builtin.mxl_input' },
++        { id: 'builtin.mxl_output', exposed_properties: [{ name: 'data_flow_id' }] },
++      ],
++    });
++    await activate(strom, ['src-cam'], [{ ...mxlOutput, mxl: { ...mxlOutput.mxl, dataFlowId: pgm } }]);
++    const flow = strom.captured[0]!;
++
++    const [output] = byDef(flow, 'builtin.mxl_output');
++    expect(output!.properties).toMatchObject({ data_flow_id: pgm, data_source_flow_ids: cue });
++    expect(flow.blocks.some((b) => b.id === output!.properties['mixer_block_id'])).toBe(true);
++    expect(byDef(flow, 'builtin.mxl_input')[0]!.properties).not.toHaveProperty('data_flow_id');
++  });
++
+   it('fills black for a sound-only source and silence for a picture-only one', async () => {
+     mxlSource('src-a-only', { audioFlowId: CAM_A });
+     mxlSource('src-v-only', { videoFlowId: CAM_V });
+diff --git a/src/__tests__/mxl.test.ts b/src/__tests__/mxl.test.ts
+index 6a376b0..0d086a3 100644
+--- a/src/__tests__/mxl.test.ts
++++ b/src/__tests__/mxl.test.ts
+@@ -5,7 +5,7 @@
+ 
+ import { describe, it, expect, vi } from 'vitest';
+ import {
+-  MxlOutputInput, MxlSourceInput, mxlBlockProperties, mxlFlowsHealth, mxlUnavailableReason,
++  MxlOutputInput, MxlSourceInput, mxlBlockProperties, mxlCueProperties, mxlFlowsHealth, mxlUnavailableReason,
+   listRegistryFlows, mxlOutputFlowWritten, mxlOutputOverSource, type MxlRegistryListing,
+ } from '../lib/mxl.js';
+ 
+@@ -35,6 +35,49 @@ describe('mxl input validation', () => {
+   });
+ });
+ 
++describe('mxl data flows', () => {
++  const D = '11111111-0000-4000-8000-00000000002a';
++
++  it('takes a data flow beside a video flow only, with an id of its own', () => {
++    expect(MxlSourceInput.safeParse({ videoFlowId: V, dataFlowId: D }).success).toBe(true);
++    expect(MxlOutputInput.safeParse({ videoFlowId: V, dataFlowId: D }).success).toBe(true);
++    expect(MxlSourceInput.safeParse({ dataFlowId: D }).success).toBe(false);
++    expect(MxlSourceInput.safeParse({ videoFlowId: V, dataFlowId: V }).success).toBe(false);
++  });
++
++  it('does not give the data flow to the input block', () => {
++    expect(mxlBlockProperties({ videoFlowId: V, dataFlowId: D })).not.toHaveProperty('data_flow_id');
++  });
++
++  it('lists the inputs\' data flows by mixer pad, leaving places empty', () => {
++    const out = '11111111-0000-4000-8000-0000000000f2';
++    const properties = mxlCueProperties(
++      { videoFlowId: V, dataFlowId: out },
++      [
++        { pad: 0, mxl: { videoFlowId: V } },
++        { pad: 2, mxl: { videoFlowId: V, dataFlowId: D, delayMs: 200 } },
++      ],
++      'vm',
++    );
++    expect(properties).toEqual({
++      data_flow_id: out,
++      data_source_flow_ids: `,,${D}`,
++      data_source_delays_ms: ',,200',
++      mixer_block_id: 'vm',
++    });
++    expect(mxlCueProperties({ videoFlowId: V }, [], 'vm')).toEqual({});
++  });
++
++  it('refuses a Strom whose MXL Output cannot write data', () => {
++    const needs = { sources: [], outputs: ['PGM'], dataOutputs: ['PGM'] };
++    const block = (names: string[]) => [
++      { id: 'builtin.mxl_output', exposed_properties: names.map((name) => ({ name })) },
++    ];
++    expect(mxlUnavailableReason(block([]) as never, needs)).toContain('data flow');
++    expect(mxlUnavailableReason(block(['data_flow_id']) as never, needs)).toBeNull();
++  });
++});
++
+ describe('mxlBlockProperties', () => {
+   it('names the mode by the flows and leaves unset values to Strom', () => {
+     expect(mxlBlockProperties({ videoFlowId: V, audioFlowId: A })).toEqual({ mode: 'audio_video', video_flow_id: V, audio_flow_id: A });
+diff --git a/src/db/types.ts b/src/db/types.ts
+index a955986..cb2b41a 100644
+--- a/src/db/types.ts
++++ b/src/db/types.ts
+@@ -173,6 +173,8 @@ export interface HtmlSourceAuth {
+ export interface MxlFlows {
+   videoFlowId?: string;
+   audioFlowId?: string;
++  /** A data flow carrying SCTE-35 cues beside the video; needs `videoFlowId`. */
++  dataFlowId?: string;
+   /** MXL domain directory on the Strom host; absent = Strom's default. */
+   domain?: string;
+ }
+diff --git a/src/lib/flow-generator.ts b/src/lib/flow-generator.ts
+index 83daebf..82ac492 100644
+--- a/src/lib/flow-generator.ts
++++ b/src/lib/flow-generator.ts
+@@ -11,7 +11,9 @@ import { DEFAULT_FLOW, type FlowTopology } from './default-flow.js';
+ import { decryptAddressPassphrase } from './srt-passphrase-crypto.js';
+ import { decryptStreamKey } from './rtmp-credentials-crypto.js';
+ import { composeRtmpUrl } from './rtmp.js';
+-import { MXL_INPUT_BLOCK, MXL_OUTPUT_BLOCK, mxlBlockProperties, mxlOutputOverSource, mxlUnavailableReason } from './mxl.js';
++import {
++  MXL_INPUT_BLOCK, MXL_OUTPUT_BLOCK, mxlBlockProperties, mxlCueProperties, mxlOutputOverSource, mxlUnavailableReason,
++} from './mxl.js';
+ import { safeFlowProjection } from './log-redact.js';
+ import { VIRTUAL_SOURCES, assignAudioChannels } from './audio-channels.js';
+ import { assignReturnBuses, returnSendMatrix } from './return-feeds.js';
+@@ -314,6 +316,7 @@ export async function activateStromFlow(
+       .filter((s): s is SourceDoc => s?.streamType === 'mxl')
+       .map((s) => s.name),
+     outputs: (outputDocs ?? []).filter((o) => o.outputType === 'mxl').map((o) => o.name),
++    dataOutputs: (outputDocs ?? []).filter((o) => o.outputType === 'mxl' && o.mxl?.dataFlowId).map((o) => o.name),
+   };
+   const mxlClash = mxlOutputOverSource(
+     liveAssignments.map((a) => sourceMap.get(a.sourceId)).filter((s): s is SourceDoc => s?.streamType === 'mxl'),
+@@ -1464,13 +1467,29 @@ export async function activateStromFlow(
+           ...outputDoc.mxl,
+           videoFlowId: videoPad ? outputDoc.mxl.videoFlowId : undefined,
+           audioFlowId: mainAudioSource ? outputDoc.mxl.audioFlowId : undefined,
++          dataFlowId: videoPad ? outputDoc.mxl.dataFlowId : undefined,
+         };
+         if (!flows.videoFlowId && !flows.audioFlowId) continue;
+         flow.blocks.push({
+           id: blockId,
+           block_definition_id: MXL_OUTPUT_BLOCK,
+           name: outputDoc.name,
+-          properties: { ...mxlBlockProperties(flows), label: outputDoc.name },
++          properties: {
++            ...mxlBlockProperties(flows),
++            // With a data flow, Strom writes the cues of the input on air.
++            ...(mixerBlockId
++              ? mxlCueProperties(
++                  flows,
++                  liveAssignments.flatMap((a) => {
++                    const mxl = sourceMap.get(a.sourceId)?.mxl;
++                    const pad = mixerInputMap[a.mixerInput];
++                    return mxl && pad !== undefined ? [{ pad, mxl }] : [];
++                  }),
++                  mixerBlockId,
++                )
++              : {}),
++            label: outputDoc.name,
++          },
+           position: { x: COL_OUTPUT, y: ROW_START + outputBlockIndex * ROW_H },
+         });
+         outputBlockIndex++;
+diff --git a/src/lib/mxl.ts b/src/lib/mxl.ts
+index 1d1e053..cf16928 100644
+--- a/src/lib/mxl.ts
++++ b/src/lib/mxl.ts
+@@ -33,6 +33,7 @@ const domain = z
+ const flowsShape = {
+   videoFlowId: flowId.optional(),
+   audioFlowId: flowId.optional(),
++  dataFlowId: flowId.optional(),
+   domain: domain.optional(),
+ };
+ 
+@@ -42,6 +43,12 @@ function checkFlowIds(value: MxlFlows, ctx: z.RefinementCtx): void {
+   } else if (value.videoFlowId === value.audioFlowId) {
+     ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'videoFlowId and audioFlowId must differ' });
+   }
++  if (!value.dataFlowId) return;
++  if (!value.videoFlowId) {
++    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'dataFlowId needs a videoFlowId' });
++  } else if (value.dataFlowId === value.videoFlowId || value.dataFlowId === value.audioFlowId) {
++    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'dataFlowId must differ from the other flow ids' });
++  }
+ }
+ 
+ /** `mxl` on an output: the flows Strom writes the programme to. */
+@@ -71,6 +78,34 @@ export function mxlBlockProperties(flows: MxlFlows | MxlSourceSettings): Record<
+   };
+ }
+ 
++/**
++ * The extra properties of an MXL Output that writes a data flow: the cue data of
++ * whichever mixer input is on air. `inputs` are the production's MXL sources by
++ * their vision-mixer pad; those without a data flow, or in another domain than
++ * the output, leave their place empty.
++ */
++export function mxlCueProperties(
++  output: MxlFlows,
++  inputs: ReadonlyArray<{ pad: number; mxl: MxlSourceSettings }>,
++  mixerBlockId: string,
++): Record<string, unknown> {
++  if (!output.dataFlowId) return {};
++  const cued = inputs.filter((i) => i.mxl.dataFlowId && !domainsDiffer(i.mxl.domain, output.domain));
++  const places = cued.length === 0 ? 0 : Math.max(...cued.map((i) => i.pad)) + 1;
++  const ids = new Array<string>(places).fill('');
++  const delays = new Array<string>(places).fill('');
++  for (const { pad, mxl } of cued) {
++    ids[pad] = mxl.dataFlowId!;
++    delays[pad] = mxl.delayMs === undefined ? '' : String(mxl.delayMs);
++  }
++  return {
++    data_flow_id: output.dataFlowId,
++    data_source_flow_ids: ids.join(','),
++    data_source_delays_ms: delays.join(','),
++    mixer_block_id: mixerBlockId,
++  };
++}
++
+ /**
+  * Why this Strom cannot run a production with these MXL needs, or null when it
+  * can. An unreadable block list (`null`) answers null: creating the flow then
+@@ -78,7 +113,7 @@ export function mxlBlockProperties(flows: MxlFlows | MxlSourceSettings): Record<
+  */
+ export function mxlUnavailableReason(
+   blocks: readonly BlockDefinition[] | null,
+-  needs: { sources: readonly string[]; outputs: readonly string[] },
++  needs: { sources: readonly string[]; outputs: readonly string[]; dataOutputs?: readonly string[] },
+ ): string | null {
+   if (!blocks) return null;
+   const have = new Set(blocks.map((b) => b.id));
+@@ -89,7 +124,17 @@ export function mxlUnavailableReason(
+   if (needs.outputs.length > 0 && !have.has(MXL_OUTPUT_BLOCK)) {
+     missing.push(`${MXL_OUTPUT_BLOCK} (for output ${needs.outputs.map((n) => `"${n}"`).join(', ')})`);
+   }
+-  if (missing.length === 0) return null;
++  if (missing.length === 0) {
++    // An older MXL Output block would ignore the data flow without saying so.
++    const output = blocks.find((b) => b.id === MXL_OUTPUT_BLOCK);
++    const writesData = output?.exposed_properties?.some((p) => p.name === 'data_flow_id') ?? false;
++    const dataOutputs = needs.dataOutputs ?? [];
++    if (dataOutputs.length === 0 || writesData) return null;
++    return (
++      `This Strom's MXL Output cannot write a data flow (output ${dataOutputs.map((n) => `"${n}"`).join(', ')}). ` +
++      'Use a Strom that can, or remove the data flow id from the output.'
++    );
++  }
+   return (
+     `This Strom has no ${missing.join(' or ')}. ` +
+     'Use a Strom with the MXL blocks and the gst-mxl-rs plugin, or remove the MXL source or output from the production.'
+@@ -105,7 +150,7 @@ export interface NamedMxlFlows {
+ }
+ 
+ const flowIdsOf = (flows: MxlFlows): string[] =>
+-  [flows.videoFlowId, flows.audioFlowId].filter((id): id is string => !!id);
++  [flows.videoFlowId, flows.audioFlowId, flows.dataFlowId].filter((id): id is string => !!id);
+ 
+ /** Two named domains that differ hold different flows; an unnamed one may be either. */
+ const domainsDiffer = (a: string | undefined, b: string | undefined): boolean =>
+@@ -205,8 +250,7 @@ export function mxlFlowsHealth(flows: MxlFlows, listing: MxlRegistryListing | nu
+   if (!listing || !listing.available) return 'unknown';
+   if (flows.domain && flows.domain.replace(/\/+$/, '') !== listing.domain.replace(/\/+$/, '')) return 'unknown';
+   let unsure = false;
+-  for (const id of [flows.videoFlowId, flows.audioFlowId]) {
+-    if (!id) continue;
++  for (const id of flowIdsOf(flows)) {
+     const flow = listing.flows.find((f) => f.id.toLowerCase() === id);
+     if (!flow || flow.writerActive === false) return 'down';
+     if (flow.writerActive !== true) unsure = true;
+diff --git a/src/routes/outputs.ts b/src/routes/outputs.ts
+index 271ee61..c76bbad 100644
+--- a/src/routes/outputs.ts
++++ b/src/routes/outputs.ts
+@@ -80,9 +80,11 @@ function statusFor(doc: OutputDoc, live: Set<string> | null, listing: MxlRegistr
+ async function mxlFlowHolder(flows: MxlFlows, selfId: string): Promise<string | null> {
+   // findTrusted: literal selector written here, no request data (#257)
+   const result = await getOutputsDb().findTrusted({ selector: { type: 'output', outputType: 'mxl' }, limit: 200 });
+-  const wanted = [flows.videoFlowId, flows.audioFlowId].filter(Boolean);
++  const wanted = [flows.videoFlowId, flows.audioFlowId, flows.dataFlowId].filter(Boolean);
+   const holder = (result.docs as unknown as OutputDoc[]).find(
+-    (o) => o._id !== selfId && [o.mxl?.videoFlowId, o.mxl?.audioFlowId].some((id) => id && wanted.includes(id)),
++    (o) =>
++      o._id !== selfId &&
++      [o.mxl?.videoFlowId, o.mxl?.audioFlowId, o.mxl?.dataFlowId].some((id) => id && wanted.includes(id)),
+   );
+   return holder?.name ?? null;
+ }
+diff --git a/src/services/mxl-activation.ts b/src/services/mxl-activation.ts
+index 7271bae..539e29d 100644
+--- a/src/services/mxl-activation.ts
++++ b/src/services/mxl-activation.ts
+@@ -58,6 +58,7 @@ export async function mxlActivationRefusal(
+     const missing = mxlUnavailableReason(blocks, {
+       sources: sources.map((s) => s.name),
+       outputs: outputs.map((o) => o.name),
++      dataOutputs: outputs.filter((o) => o.mxl?.dataFlowId).map((o) => o.name),
+     });
+     return missing ? { statusCode: 422, error: missing } : null;
+   } catch (err) {
+-- 
+2.43.0
+

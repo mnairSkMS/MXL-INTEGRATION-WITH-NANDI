@@ -43,6 +43,11 @@ Nothing is pushed upstream and no Nandi code is in it. There is no build script 
 - **Not changed:** an MXL source or output in an active production cannot be edited or deleted, as for every type. Audio stream choice,
   input recording and commentator preview do not apply to MXL sources and are not shown.
 
+## Cue data flow field (2026-12-07; type-checked and tested 2026-12-08)
+
+The MXL source and output forms have a third, optional field, "Cue data flow" (`dataFlowId`). Type check, lint and all 701 tests pass. The field
+has not been tried in a browser.
+
 ## Used in a browser
 
 [tests/manual/mxl/studio-stack.sh](../../tests/manual/mxl/studio-stack.sh) starts the two Nandi cameras, Strom, the flow registry and
