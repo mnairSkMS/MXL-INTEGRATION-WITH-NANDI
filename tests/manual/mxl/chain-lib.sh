@@ -6,15 +6,22 @@
 # CAM_A, CAM_B, AUD_A, AUD_B, PGM, PGM_AUD, CONTAINERS and the functions fail, ok and note. The caller starts the cameras.
 
 LOGGER='"application": { "logger": { "transcoder": { "level": "log", "console": { "enable": true, "colors": false, "stderr": false } } } }'
+# CAM_OUTPUT=1 publishes the camera through an output of type mxl instead of the source tap. Its frames then reach the
+# mixer about 0.8 s late, which is how a source later than its delay is made here (no cue data in this form).
 camera_config() {  # camera_config <name> <video flow> <audio flow> [data flow]
     local data=""
     [ -n "${4:-}" ] && data=", \"data\": { \"flowId\": \"$4\" }"
     local tap=", \"mxlTap\": { \"domain\": \"/run/mxl\", \"video\": { \"flowId\": \"$2\" }, \"audio\": { \"flowId\": \"$3\", \"channels\": 2 }$data }"
+    local version=1.4.2 mxl_output=""
+    if [ "${CAM_OUTPUT:-0}" = 1 ]; then
+        version=1.5.0 tap=""
+        mxl_output="{ \"type\": \"mxl\", \"name\": \"programme\", \"mxl\": { \"domain\": \"/run/mxl\", \"video\": { \"flowId\": \"$2\", \"width\": ${SIZE%x*}, \"height\": ${SIZE#*x}, \"rate\": 25 }, \"audio\": { \"flowId\": \"$3\", \"channels\": 2 } } },"
+    fi
     cat > "$OUT/$1.json" <<JSON
-{ "version": "1.4.2", $LOGGER,
+{ "version": "$version", $LOGGER,
   "transcoder": {
     "inputs": [ { "transport": { "uri": "udp://127.0.0.1:2222" }$tap } ],
-    "outputs": [ { "transports": [ { "uri": "udp://127.0.0.1:4444" } ], "container": "mpegts", "streams": [
+    "outputs": [ $mxl_output { "transports": [ { "uri": "udp://127.0.0.1:4444" } ], "container": "mpegts", "streams": [
       { "type": "audio", "codec": "aac", "audio": { "rate": 48000, "channels": 2 }, "aac": { "encoder": "fdkaacenc", "properties": { "bitrate": "128000" }, "caps": {} } },
       { "type": "video", "codec": "h264", "video": { "width": 320, "height": 180 }, "h264": { "encoder": "x264enc", "properties": { "key-int-max": "50", "tune": "zerolatency", "speed-preset": "ultrafast", "bitrate": "300" }, "caps": {} } } ] } ] } }
 JSON

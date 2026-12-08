@@ -1,0 +1,212 @@
+From 5069f1680026730456ec6b4f5ddb310bef9fd55e Mon Sep 17 00:00:00 2001
+From: mnairSkMS <309693688+mnairSkMS@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:38:32 +0530
+Subject: [PATCH] feat(mxl): MXL Input warns when its video stays later than
+ its delay
+
+A live compositor discards a late frame that reaches it while it is composing, so a source that stays later than delay_ms can hold its first picture in the mixer with nothing to say why. The block now warns, in the log and on the flow's bus, when video has arrived more than 100 ms after its delayed time for 2 s, again every 30 s, and names a delay that covers it.
+---
+ backend/src/blocks/builtin/mxl/input.rs | 135 ++++++++++++++++++++++--
+ 1 file changed, 126 insertions(+), 9 deletions(-)
+
+diff --git a/backend/src/blocks/builtin/mxl/input.rs b/backend/src/blocks/builtin/mxl/input.rs
+index cee130d3..5585a73e 100644
+--- a/backend/src/blocks/builtin/mxl/input.rs
++++ b/backend/src/blocks/builtin/mxl/input.rs
+@@ -15,6 +15,11 @@
+ //! before its time and a syncing consumer does not drop it. The appsrc still
+ //! reports a minimum latency of 0: shifted, the media is not late.
+ //!
++//! **A source later than the delay.** A grain that arrives after its shifted
++//! time is late, and a live mixer discards late frames that reach it while it
++//! is composing: a steadily late source can freeze on its first picture. The
++//! block warns when video has stayed late, and names the delay it needs.
++//!
+ //! What the block does about a lost source is only to report it (a warning on
+ //! the flow's bus and in the log). What a mixer should show instead is a
+ //! decision for the operator, not made here.
+@@ -30,9 +35,10 @@ use gstreamer as gst;
+ use gstreamer::prelude::*;
+ use gstreamer_app as gst_app;
+ use std::collections::HashMap;
++use std::sync::Mutex;
+ use strom_types::block::StreamMode;
+ use strom_types::{block::*, PropertyValue, *};
+-use tracing::info;
++use tracing::{info, warn};
+ 
+ /// Default of `delay_ms`. A reader behind a 1080p writer on a busy host was
+ /// measured up to 669 ms late; 500 ms covers it in all but rare stalls.
+@@ -41,6 +47,74 @@ pub(super) const DEFAULT_DELAY_MS: i64 = 500;
+ /// consumer takes each buffer at its time.
+ const HEADROOM: gst::ClockTime = gst::ClockTime::from_mseconds(500);
+ 
++/// How late video must be to count. Above the jitter of a source that is on
++/// time, below what the mixer's own latency usually absorbs.
++const LATE_AFTER: gst::ClockTime = gst::ClockTime::from_mseconds(100);
++/// How long video must stay late before it is reported: a stall passes, and
++/// only a source that stays late freezes.
++const LATE_FOR: gst::ClockTime = gst::ClockTime::from_seconds(2);
++/// How often a source that stays late is reported again.
++const LATE_AGAIN: gst::ClockTime = gst::ClockTime::from_seconds(30);
++
++/// Whether a flow's video has stayed later than the delay.
++#[derive(Default)]
++struct Lateness {
++    since: Option<gst::ClockTime>,
++    worst: gst::ClockTime,
++    reported: Option<gst::ClockTime>,
++}
++
++impl Lateness {
++    /// Note a buffer that was due at `due` and arrived at `now`. Returns how
++    /// late the latest one was, when it is time to report it.
++    fn note(&mut self, now: gst::ClockTime, due: gst::ClockTime) -> Option<gst::ClockTime> {
++        let late = now.saturating_sub(due);
++        if late <= LATE_AFTER {
++            self.since = None;
++            self.worst = gst::ClockTime::ZERO;
++            return None;
++        }
++        let since = *self.since.get_or_insert(now);
++        self.worst = self.worst.max(late);
++        if now.saturating_sub(since) < LATE_FOR
++            || self
++                .reported
++                .is_some_and(|at| now.saturating_sub(at) < LATE_AGAIN)
++        {
++            return None;
++        }
++        self.reported = Some(now);
++        Some(std::mem::take(&mut self.worst))
++    }
++}
++
++/// A delay that would cover a source `late` past `delay`, with 100 ms to
++/// spare, in steps of 100 ms.
++fn delay_needed(delay: gst::ClockTime, late: gst::ClockTime) -> u64 {
++    ((delay + late).mseconds().div_ceil(100) + 1) * 100
++}
++
++/// Warn, in the log and on the flow's bus, that a video flow stays late.
++fn report_late(
++    appsrc: &gst_app::AppSrc,
++    block_id: &str,
++    flow_id: &str,
++    delay: gst::ClockTime,
++    late: gst::ClockTime,
++) {
++    let message = format!(
++        "MXL Input {}: video of flow {} arrives up to {} ms later than its delay of {} ms, and a \
++         mixer can freeze a source this late. Set the delay to at least {} ms",
++        block_id,
++        flow_id,
++        late.mseconds(),
++        delay.mseconds(),
++        delay_needed(delay, late)
++    );
++    warn!("{}", message);
++    gst::element_warning!(appsrc, gst::StreamError::Failed, ("{}", message));
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Kind {
+     Video,
+@@ -72,14 +146,17 @@ impl Kind {
+ /// Push one sample into the block's appsrc, `delay` later. A buffer without
+ /// a timestamp is dropped: `mxlsrc` stamps every grain, and an unstamped
+ /// buffer fails a muxer downstream and the whole flow with it.
+-fn forward(sample: &gst::Sample, appsrc: &gst_app::AppSrc, delay: gst::ClockTime) {
+-    let Some(buffer) = sample.buffer() else {
+-        return;
+-    };
+-    let Some(pts) = buffer.pts() else { return };
++/// Returns the time the buffer is due in the flow.
++fn forward(
++    sample: &gst::Sample,
++    appsrc: &gst_app::AppSrc,
++    delay: gst::ClockTime,
++) -> Option<gst::ClockTime> {
++    let buffer = sample.buffer()?;
++    let pts = buffer.pts()?;
+     let mut shifted = buffer.copy();
+     {
+-        let Some(b) = shifted.get_mut() else { return };
++        let b = shifted.get_mut()?;
+         b.set_pts(pts + delay);
+         if let Some(dts) = buffer.dts() {
+             b.set_dts(dts + delay);
+@@ -93,6 +170,7 @@ fn forward(sample: &gst::Sample, appsrc: &gst_app::AppSrc, delay: gst::ClockTime
+     }
+     // Flushing while the flow starts or stops; the next buffer tries again.
+     let _ = appsrc.push_sample(&builder.build());
++    Some(pts + delay)
+ }
+ 
+ fn delay_ms(properties: &HashMap<String, PropertyValue>) -> Result<u64, BlockBuildError> {
+@@ -187,14 +265,29 @@ impl BlockBuilder for MxlInputBuilder {
+                 .leaky_type(gst_app::AppLeakyType::Downstream)
+                 .build();
+             let weak = appsrc.downgrade();
++            let lateness = (kind == Kind::Video).then(|| Mutex::new(Lateness::default()));
++            let (block_id, flow) = (instance_id.to_string(), flow_id.clone());
+             readers.push(FlowReader::new(
+                 kind.name(),
+                 kind.flow_property(),
+                 flow_id.clone(),
+                 appsrc.upcast_ref(),
+                 Box::new(move |sample: &gst::Sample| {
+-                    if let Some(appsrc) = weak.upgrade() {
+-                        forward(sample, &appsrc, delay);
++                    let Some(appsrc) = weak.upgrade() else { return };
++                    let Some(due) = forward(sample, &appsrc, delay) else {
++                        return;
++                    };
++                    let (Some(lateness), Some(now)) =
++                        (lateness.as_ref(), appsrc.current_running_time())
++                    else {
++                        return;
++                    };
++                    let late = lateness
++                        .lock()
++                        .unwrap_or_else(|p| p.into_inner())
++                        .note(now, due);
++                    if let Some(late) = late {
++                        report_late(&appsrc, &block_id, &flow, delay, late);
+                     }
+                 }),
+             ));
+@@ -308,6 +401,30 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn video_that_stays_late_is_reported_and_a_stall_is_not() {
++        let ms = gst::ClockTime::from_mseconds;
++        let mut lateness = Lateness::default();
++        let mut feed = |from: u64, to: u64, late: u64| {
++            (from..to)
++                .step_by(40)
++                .filter_map(|t| lateness.note(ms(t + late), ms(t)))
++                .collect::<Vec<_>>()
++        };
++        assert!(feed(0, 10_000, 80).is_empty(), "within the jitter");
++        assert!(feed(10_000, 11_000, 600).is_empty(), "a stall of 1 s");
++        assert!(feed(11_000, 12_000, 0).is_empty());
++        assert_eq!(feed(12_000, 20_000, 300), [ms(300)], "once it has lasted");
++        assert_eq!(feed(20_000, 50_000, 300), [ms(300)], "again 30 s later");
++    }
++
++    #[test]
++    fn the_delay_asked_for_covers_the_lateness() {
++        let ms = gst::ClockTime::from_mseconds;
++        assert_eq!(delay_needed(ms(500), ms(300)), 900);
++        assert_eq!(delay_needed(ms(500), ms(301)), 1000);
++    }
++
+     #[test]
+     fn delay_is_checked() {
+         let p = |v: PropertyValue| HashMap::from([("delay_ms".to_string(), v)]);
+-- 
+2.43.0
+

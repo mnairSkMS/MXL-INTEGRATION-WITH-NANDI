@@ -74,6 +74,22 @@ These were one-off probes and are not in the script.
 (`mxlCueProperties`), and activation is refused on a Strom whose MXL Output cannot write one. Type check and all 2325 tests pass. See the
 backend's `docs/specs/mxl.md` and [41](../codebase/41-mxl-integration.md#camera-cues-through-the-strom-mixer).
 
+## A late source is reported to the operator (2026-12-08)
+
+Strom's MXL Input warns when a source stays later than its delay, which can freeze it in the mixer
+([02](02-strom-blocks.md#found-on-2026-12-08-a-late-source-can-freeze-in-the-mixer)). The meter relay turns that one warning into an
+`ERROR` controller message that names the source and the delay it needs (`src/services/mxl-late.ts`); other pipeline warnings are not
+forwarded. Studio shows it as a pop-up, with no change to Studio:
+
+> Cam A is arriving late and may freeze on air. Set its delay to at least 1000 ms, then activate the production again.
+
+Type check and all 2329 tests pass. `openlive-chain.sh late` on the rebuilt images: a controller was told about both late cameras, twice
+in 40 s; with `CAM_OUTPUT=0` (cameras on time) it was told nothing. Also seen on Studio's controller screen with `demo-stack.sh` and
+`CAM_OUTPUT=1`.
+
+Limits: the pop-up lasts 6 s and returns every 30 s while the source stays late; nothing is shown where no controller screen is open,
+and a screen opened later waits for the next warning; only MXL sources are covered.
+
 ## Open
 
 - Switching (CUT, fade, SET_PVW with TAKE) over MXL was run on 2026-12-01 with `openlive-chain.sh switch` ([04](04-nandi-chain.md)): clean with the GPU compositor, one run of ten with a black picture at the cuts back to camera A with the CPU compositor. With audio-follows-video on, the sound follows the picture within 0.4 s (150 ms after a cut; one run, [04](04-nandi-chain.md)).

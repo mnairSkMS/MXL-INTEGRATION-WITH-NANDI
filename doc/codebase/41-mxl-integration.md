@@ -609,7 +609,10 @@ output is checked by `cue_check.py`, which reads from each picture what the mixe
   without a warning from MXL Output.
 - **A source later than its `delayMs` freezes in the mixer.** Seen when the cue cameras published through an output of type `mxl`:
   their frames arrived about 0.9 s late against a delay of 500 ms, and the programme held each camera's first picture. Source taps
-  arrive about 0.1 s late. MXL Output warns when it finds no cue data of the input on air.
+  arrive about 0.1 s late. MXL Output warns when it finds no cue data of the input on air. The cause is in GStreamer's live
+  compositor, which discards frames that are past their time ([43](43-issue-register.md), R44). MXL Input now warns and names the
+  delay needed ([02](../integration/02-strom-blocks.md)), and Studio shows it ([03](../integration/03-openlive-backend.md)); the freeze
+  itself is not fixed.
 - **Not covered.** A time offset set on a source in OpenLive is not followed (its cues would be misplaced or lost; not tried).
   GPU compositor, 1080p, long runs, POIS conditioning or local ad insertion with a tapped data flow, and the Studio field in a
   browser were not tried. The demo's test cameras send no cues.

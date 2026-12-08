@@ -115,3 +115,24 @@ reader pipeline and its watchdog moved from `input.rs` to `reader.rs`, which bot
 - Not checked: whether a Strom pipeline can hit the `mxlsrc` lock deadlock that patch 010 fixes. The patch is in the image.
 - Not done: flows with more than two cameras, a check of audio against video timing (A/V sync), and long runs.
 - Next: step 3, OpenLive and Studio (MXL source and output types).
+
+## Found on 2026-12-08: a late source can freeze in the mixer
+
+GStreamer's live compositor discards a frame that is past its time if it arrives while a picture is being composed. A source that stays
+late can therefore hold its first picture ([43](../codebase/43-issue-register.md), R44). MXL Input now warns, in the log and on the
+flow's bus, when a video flow has arrived more than 100 ms after its delayed time for 2 s, again every 30 s, and names a delay that
+covers it (`MXL Input ... arrives up to N ms later than its delay of D ms ... Set the delay to at least S ms`). It does not change the
+media: the delay is set by whoever configures the source. Tests: `video_that_stays_late_is_reported_and_a_stall_is_not`,
+`the_delay_asked_for_covers_the_lateness` (23 of 23 MXL tests, clippy and `cargo fmt` clean).
+
+Run with a debug build of Strom mounted into the image, `openlive-chain.sh flows`, 20 s each (cameras made late by publishing through an
+`mxl` output instead of the tap, `CAM_OUTPUT=1`):
+
+| Cameras | `delayMs` | Late by (as warned) | Mixer's flow | Warnings |
+|---|---|---|---|---|
+| source tap | 500 | not late | 500 pictures, 0 repeated | none |
+| late | 500 | 304 to 357 ms | 497 of 500 repeated | yes, asks for 1000 ms |
+| late | 650 | 152 to 196 ms | 500 pictures, 0 repeated | yes, asks for 1000 ms |
+
+The Strom image was rebuilt with it the same day. With late cameras at the 1000 ms it asks for, the mixer's flow had 750 pictures in
+30 s with none repeated, and there was no warning. OpenLive passes the warning to Studio ([03](03-openlive-backend.md)).

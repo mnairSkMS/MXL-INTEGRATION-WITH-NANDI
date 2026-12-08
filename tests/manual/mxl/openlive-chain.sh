@@ -4,7 +4,7 @@
 # a Nandi programme channel (MXL input) -> HLS (two renditions), DASH and SRT. Needs Docker, python3, curl, couchdb:3,
 # the Nandi test image, the Strom MXL image, an OpenLive image (docker/openlive-mxl/build.sh) and the test licence.
 #
-#   tests/manual/mxl/openlive-chain.sh [run|sync|flows|cues|switch|mixercues|mixereffects]
+#   tests/manual/mxl/openlive-chain.sh [run|sync|flows|cues|switch|mixercues|mixereffects|late]
 #       env: SIZE (1280x720), CAM_DELAY_MS (the delay of Strom's MXL inputs, 500), STROM_GPU=1,
 #            AFV=1 (switch only) sends AFV_SET for both inputs first, as an operator's screen does, and measures how late the
 #            sound follows the picture (150 ms after a cut, 250 to 410 ms before the middle of a fade; R40 was a fault in the check),
@@ -28,6 +28,8 @@
 # camera on air, in their place against the picture (cue_check.py). About 3 minutes.
 # mixereffects: the same with a 14 s fade, a fade to black and a picture-in-picture instead of cuts: the incoming camera's cues
 # go out from the start of a fade, none while faded to black, the background camera's in a picture-in-picture.
+# late: both cameras arrive later than their delay (CAM_OUTPUT=1); a controller, which is what Studio is, must be told which
+# camera and what delay to set. With CAM_OUTPUT=0 the cameras are on time and it must be told nothing. About 2 minutes.
 
 [ "${1:-}" = "--inside" ] || { . "$(dirname "${BASH_SOURCE[0]}")/../../../docker/lib/heavy.sh" && heavy_lock "$(basename "$0")"; } || exit 1   # memory ceiling, one heavy job at a time (WORKING-RULES.md)
 MODE="${1:-run}"
@@ -64,6 +66,7 @@ FLOWS_WANTED=4
 PIPS=""
 if [[ $MODE == mixer* ]]; then PGM_CUE=11111111-0000-4000-8000-0000000000f2 CUE_FEED=1 FLOWS_WANTED=6; fi
 [ "$MODE" = mixereffects ] && PIPS=',"num_pips":"1"'
+[ "$MODE" = late ] && CAM_OUTPUT="${CAM_OUTPUT:-1}"
 NET=chain-mxl-$$
 VOL=chain-mxl-$$
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/chain-mxl-XXXXXX"); chmod 0777 "$OUT"; mkdir -m 0777 "$OUT/pgm"
@@ -390,6 +393,18 @@ if [ "$MODE" = switch ]; then
     if [ -n "$AFV" ]; then judge "the SRT output's sound against the picture, audio-follows-video on," followlag "switchsrt.ts"
     else in_pgm "timeout 60 python3 -I /work/chain_check.py tones /runtime/switchsrt.ts" 2>&1 | sed 's/^/note: SRT output, /'; fi
     judge "the SRT output through the switches" switch "switchsrt.ts 3 3"
+    exit $RC
+fi
+
+if [ "$MODE" = late ]; then
+    # Strom repeats its warning every 30 s, so 40 s of a controller hears it at least once.
+    controller '[[40000,{"type":"SET_PVW","mixerInput":"video_in_1","cmdId":"late"}]]' || fail "the controller did not connect"
+    grep ' ERROR ' "$OUT/controller.log" | sed "s/^/note: controller: /"
+    for cam in "Cam A" "Cam B"; do
+        told=$(grep -c " ERROR .*$cam is arriving late" "$OUT/controller.log")
+        if [ "$CAM_OUTPUT" = 1 ]; then [ "$told" -ge 1 ] && ok "late: the controller was told about $cam" || fail "late: the controller was not told about $cam"
+        else [ "$told" = 0 ] && ok "on time: nothing about $cam" || fail "on time: the controller was told $cam is late ($told times)"; fi
+    done
     exit $RC
 fi
 

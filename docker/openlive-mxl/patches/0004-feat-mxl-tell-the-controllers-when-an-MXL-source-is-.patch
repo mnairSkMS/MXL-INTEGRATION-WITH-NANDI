@@ -1,0 +1,226 @@
+From 5d84f1efd2e9df8ffb7e2bb232987a899504a25b Mon Sep 17 00:00:00 2001
+From: mnairSkMS <309693688+mnairSkMS@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:49:17 +0530
+Subject: [PATCH] feat(mxl): tell the controllers when an MXL source is later
+ than its delay
+
+Strom's MXL Input warns when a source's video stays later than its delay, because the mixer can then freeze it. The warning only reached Strom's log. The meter relay now turns that one warning into an ERROR message that names the source and the delay it needs, which Studio shows as a pop-up. Other pipeline warnings are not forwarded.
+---
+ src/__tests__/meter-relay-late-source.test.ts | 103 ++++++++++++++++++
+ src/lib/strom.ts                              |   3 +
+ src/services/meter-relay.ts                   |  10 ++
+ src/services/mxl-late.ts                      |  50 +++++++++
+ 4 files changed, 166 insertions(+)
+ create mode 100644 src/__tests__/meter-relay-late-source.test.ts
+ create mode 100644 src/services/mxl-late.ts
+
+diff --git a/src/__tests__/meter-relay-late-source.test.ts b/src/__tests__/meter-relay-late-source.test.ts
+new file mode 100644
+index 0000000..2a605ee
+--- /dev/null
++++ b/src/__tests__/meter-relay-late-source.test.ts
+@@ -0,0 +1,103 @@
++/**
++ * Strom's warning about a late MXL source reaches the controllers as a message
++ * that names the source; other warnings, and warnings of other flows, do not.
++ *
++ * Fakes `ws` (so the test sends Strom's events itself) and the database.
++ */
++
++import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
++
++const broadcasts: Array<Record<string, unknown>> = [];
++vi.mock('../services/tally.service.js', async (importOriginal) => {
++  const actual = await importOriginal<typeof import('../services/tally.service.js')>();
++  return {
++    ...actual,
++    broadcast: (_id: string, message: unknown) => { broadcasts.push(message as Record<string, unknown>); },
++  };
++});
++
++vi.mock('../lib/strom-token.js', () => ({
++  getStromToken: vi.fn().mockResolvedValue(undefined),
++}));
++
++vi.mock('../db/index.js', () => ({
++  getDb: () => ({
++    get: async () => ({ sources: [{ mixerInput: 'video_in_0', sourceId: 'src-a' }] }),
++  }),
++  getSourcesDb: () => ({
++    get: async (id: string) => {
++      if (id !== 'src-a') throw new Error('missing');
++      return { name: 'Cam A' };
++    },
++  }),
++}));
++
++type WsHandler = (...args: unknown[]) => void;
++const wsHandlers = new Map<string, WsHandler>();
++vi.mock('ws', () => {
++  class FakeWebSocket {
++    constructor(_url: string, _opts?: unknown) {}
++    on(event: string, cb: WsHandler) { wsHandlers.set(event, cb); }
++    close() {}
++  }
++  return { WebSocket: FakeWebSocket };
++});
++
++const { startMeterRelay, forceStopMeterRelay } = await import('../services/meter-relay.js');
++
++const PROD = 'prod-relay-late';
++const FLOW = 'flow-relay-late';
++
++/** The text Strom's MXL Input sends (backend/src/blocks/builtin/mxl/input.rs). */
++function late(pad: number): string {
++  return `MXL Input b-input-${pad}-91a9d20e: video of flow 11111111-0000-4000-8000-00000000000a arrives up to 304 ms later than its delay of 500 ms, and a mixer can freeze a source this late. Set the delay to at least 1000 ms`;
++}
++
++async function flush(): Promise<void> {
++  for (let i = 0; i < 5; i++) await Promise.resolve();
++  await new Promise((r) => setTimeout(r, 0));
++}
++
++async function warn(flowId: string, warning: string): Promise<void> {
++  const frame = { type: 'PipelineWarning', data: { flow_id: flowId, warning, source: 'b-input-0-91a9d20e:video_src' } };
++  wsHandlers.get('message')!(Buffer.from(JSON.stringify(frame)));
++  await flush();
++}
++
++const cameraA = 'Cam A is arriving late and may freeze on air. Set its delay to at least 1000 ms, then activate the production again.';
++
++beforeEach(async () => {
++  broadcasts.length = 0;
++  wsHandlers.clear();
++  forceStopMeterRelay(PROD, 'flow-none');
++  startMeterRelay(PROD, FLOW, 'mixer', null);
++  await flush();
++});
++
++afterEach(() => {
++  forceStopMeterRelay(PROD, 'flow-none');
++});
++
++describe('meter relay late MXL source', () => {
++  it('tells the controllers which source is late and the delay it needs', async () => {
++    await warn(FLOW, late(0));
++    expect(broadcasts).toEqual([{ type: 'ERROR', error: cameraA }]);
++  });
++
++  it('reads a warning Strom has marked as repeated', async () => {
++    await warn(FLOW, `${late(0)} (repeated 2 times in the last 10 s)`);
++    expect(broadcasts).toEqual([{ type: 'ERROR', error: cameraA }]);
++  });
++
++  it('names the input by number when no source can be read for it', async () => {
++    await warn(FLOW, late(3));
++    expect(broadcasts).toEqual([{ type: 'ERROR', error: cameraA.replace('Cam A', 'Video input 4') }]);
++  });
++
++  it('stays quiet for another flow and for other warnings', async () => {
++    await warn('another-flow', late(0));
++    await warn(FLOW, 'MXL Input b-input-0-91a9d20e: no video from flow x in /run/mxl for 3.0 s; reattaching until it returns');
++    await warn(FLOW, 'A lot of buffers are being dropped.');
++    expect(broadcasts).toEqual([]);
++  });
++});
+diff --git a/src/lib/strom.ts b/src/lib/strom.ts
+index 31e908d..eb96cf1 100644
+--- a/src/lib/strom.ts
++++ b/src/lib/strom.ts
+@@ -789,6 +789,9 @@ export type FlowEvent =
+   // that emits it is not yet merged, so field names follow the issue, not a
+   // verified `events.rs` variant.
+   | { type: 'PipelineError'; data: { flow_id?: string; source: string; error: string } }
++  // A warning an element posted on the flow's bus. Open Live acts only on MXL
++  // Input's late-source warning (services/mxl-late.ts).
++  | { type: 'PipelineWarning'; data: { flow_id: string; warning: string; source?: string | null } }
+   // Emitted by Strom's block health scan only when a block's status changes
+   // (Eyevinn/strom#786). Same `{ type, data }` envelope.
+   | { type: 'BlockHealthChanged'; data: BlockHealthReport & { flow_id: string } }
+diff --git a/src/services/meter-relay.ts b/src/services/meter-relay.ts
+index 5ac045c..cea4ed8 100644
+--- a/src/services/meter-relay.ts
++++ b/src/services/meter-relay.ts
+@@ -3,6 +3,7 @@ import { config } from '../config.js';
+ import { getStromToken } from '../lib/strom-token.js';
+ import { broadcast } from './tally.service.js';
+ import { guestHealthMessage, guestHealthSnapshot } from './guest-health.js';
++import { lateInputMessage } from './mxl-late.js';
+ 
+ interface RelayEntry {
+   stop: () => void;
+@@ -92,6 +93,15 @@ export function startMeterRelay(productionId: string, flowId: string, mixerBlock
+             if (message) broadcast(productionId, message);
+             return;
+           }
++          if (event.type === 'PipelineWarning') {
++            const warnedFlowId = event.data.flow_id;
++            if (warnedFlowId !== entry.flowId) return;
++            void lateInputMessage(productionId, event.data.warning).then((message) => {
++              // The name was read from the database; the flow may be gone since.
++              if (message && !stopped && entry.flowId === warnedFlowId) broadcast(productionId, message);
++            });
++            return;
++          }
+           if (event.type !== 'MeterData') return;
+           const { flow_id, element_id, rms, peak } = event.data;
+           if (flow_id !== entry.flowId) return;
+diff --git a/src/services/mxl-late.ts b/src/services/mxl-late.ts
+new file mode 100644
+index 0000000..39c5406
+--- /dev/null
++++ b/src/services/mxl-late.ts
+@@ -0,0 +1,50 @@
++/**
++ * An MXL source that arrives later than its delay can freeze in the mixer.
++ * Strom's MXL Input says so in a pipeline warning, which names a block and a
++ * flow id; this turns that one warning into a message for the operator that
++ * names the source. Other pipeline warnings are not forwarded.
++ */
++
++import { getDb, getSourcesDb } from '../db/index.js';
++import type { ProductionDoc } from '../db/types.js';
++
++/** What Strom's warning says about a late source. */
++export interface LateInput {
++  /** Vision-mixer pad of the input (`video_in_<pad>`). */
++  pad: number;
++  /** A delay that covers the lateness, as Strom worked it out. */
++  neededMs: number;
++}
++
++// Not anchored at the end: Strom may append how often a warning repeated.
++const LATE_WARNING =
++  /^MXL Input b-input-(\d+)-[^:]+: video of flow \S+ arrives up to \d+ ms later than its delay of \d+ ms.*Set the delay to at least (\d+) ms/;
++
++export function lateInput(warning: string): LateInput | null {
++  const match = LATE_WARNING.exec(warning);
++  if (!match) return null;
++  return { pad: Number(match[1]), neededMs: Number(match[2]) };
++}
++
++export function lateInputText(name: string, neededMs: number): string {
++  return `${name} is arriving late and may freeze on air. Set its delay to at least ${neededMs} ms, then activate the production again.`;
++}
++
++/** The name of the source on a mixer pad, or the input's number when it cannot be read. */
++async function inputName(productionId: string, pad: number): Promise<string> {
++  try {
++    const doc: ProductionDoc = await getDb().get(productionId);
++    const assignment = doc.sources?.find((s) => s.mixerInput === `video_in_${pad}`);
++    if (assignment) return (await getSourcesDb().get(assignment.sourceId)).name;
++  } catch (err) {
++    console.warn('[mxl-late] could not read the name of a late source:', err);
++  }
++  return `Video input ${pad + 1}`;
++}
++
++/** The controller message for a Strom pipeline warning, or null when it is not about a late source. */
++export async function lateInputMessage(productionId: string, warning: string): Promise<{ type: 'ERROR'; error: string } | null> {
++  const late = lateInput(warning);
++  if (!late) return null;
++  return { type: 'ERROR', error: lateInputText(await inputName(productionId, late.pad), late.neededMs) };
++}
+-- 
+2.43.0
+
