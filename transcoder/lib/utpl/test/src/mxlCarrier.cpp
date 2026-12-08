@@ -176,6 +176,20 @@ TEST(MxlCarrierQueue, ACueThatIsBeingCarriedStaysUntilItsSpliceHoweverLongAgoItC
     EXPECT_EQ(queue.getStale(), 0u);
 }
 
+TEST(MxlCarrierQueue, ACarriedCueIsNotWrittenWhenTheFramesComeBackLongAfterItsSplice) {
+    CueQueue queue;
+    queue.setRate(25, 1);
+
+    ASSERT_EQ(queue.add(section(60, 1).data(), 60, frameTime(200, 25, 1), frameTime(0, 25, 1)), CueQueue::Add::ACCEPTED);
+
+    for (int n = 0; n < 10; n++) {
+        ASSERT_EQ(queue.forFrame(frameTime(n, 25, 1)).size(), 1u);
+    }
+
+    EXPECT_TRUE(queue.forFrame(frameTime(300, 25, 1)).empty());   // 4 s past the splice
+    EXPECT_EQ(queue.getStale(), 1u);
+}
+
 TEST(MxlCarrierQueue, EveryFrameGetsAnAnswerAndAFrameWithoutCuesGetsNone) {
     CueQueue queue;
     queue.setRate(25, 1);

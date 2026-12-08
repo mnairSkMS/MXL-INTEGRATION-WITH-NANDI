@@ -19,7 +19,7 @@ source -> Nandi camera B (mxlTap) -> MXL -+
 
 ## The check
 
-[tests/manual/mxl/openlive-chain.sh](../../tests/manual/mxl/openlive-chain.sh) `[run|sync|flows|cues|switch]`, media checks in
+[tests/manual/mxl/openlive-chain.sh](../../tests/manual/mxl/openlive-chain.sh) `[run|sync|flows|cues|switch|mixercues|mixereffects]`, media checks in
 [chain_check.py](../../tests/manual/mxl/chain_check.py) and [mxl_writes.py](../../tests/manual/mxl/mxl_writes.py) (which slots each
 writer fills, and how late). `flows` and `cues` repeat one part for longer. The OpenLive stack is shared with `openlive-flow.sh`
 ([openlive-lib.sh](../../tests/manual/mxl/openlive-lib.sh)).
@@ -43,7 +43,7 @@ reactivates the production under the running programme channel.
 | Camera A's channel killed and restarted | source `down` then `healthy`; programme channel keeps writing; picture back |
 | Production deactivated and activated again | programme channel stays up, reattaches, all outputs pass again |
 | Ad markers made in the programme channel | `CUE-OUT` and `CUE-IN` in both HLS renditions, both `splice_insert` sections on PID 500 of SRT (one failed run, [below](#open)) |
-| A source naming a SCTE-35 data flow | refused by OpenLive (400) |
+| A source whose data flow id is its video flow id | refused by OpenLive (400); a data flow of its own is accepted since 2026-12-08 |
 | Lip-sync, camera source to SRT output | picture 36 to 103 ms ahead of sound, 15 runs; **over the 80 ms limit in 5**; 30 more runs on 2026-12-01: 27 to 98 ms, over in 11; cause not traced; a separate fault of the MXL input (0.8 s) is fixed ([below](#lip-sync)) |
 | The same source through one Nandi engine, no mixer | picture 40 to 64 ms ahead of sound, four runs |
 | Mixer input delay of 200 ms | sound and picture pass on all outputs (first 20 s only) |
@@ -144,11 +144,11 @@ The two block faults fixed on 2026-11-27 are not the cause: the stutter happens 
 
 ## Ad markers (SCTE-35)
 
-- **Cues do not pass through the mixer.** Strom's MXL blocks carry video and audio only. A camera's cues stop there.
+- **Camera cues pass through the mixer since 2026-12-08**, when the cameras' source taps and OpenLive's sources and output name data
+  flows ([41](../codebase/41-mxl-integration.md#camera-cues-through-the-strom-mixer)).
 - **Cues made in the programme channel work**, with its outputs on `scte.mode: passthrough`.
-- The plan said to refuse SCTE-35 passthrough on an MXL input until Q7 was decided. Q7 was decided on 2026-11-11 (the main engine keeps the
-  timeline), and a blanket refusal would also stop the programme channel's own cues, so **no refusal was added to the engine**.
-- OpenLive refuses a source that names a data flow. The engine does not warn that an MXL input without a data flow brings no cues.
+- No refusal of SCTE-35 passthrough on an MXL input was added: it would also stop the programme channel's own cues. The engine does
+  not warn that an MXL input without a data flow brings no cues.
 
 ## CUT and AUTO over MXL (2026-12-01)
 

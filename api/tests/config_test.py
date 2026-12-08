@@ -136,6 +136,7 @@ def test_an_inputs_mxl_tap_block_survives_a_write(env):
         "domain": "/run/mxl",
         "video": {"flowId": "5fbec3b1-1b0b-4fd4-8f76-1d6a3c5a0c01"},
         "audio": {"flowId": "5fbec3b1-1b0b-4fd4-8f76-1d6a3c5a0c02", "channels": 2},
+        "data": {"flowId": "5fbec3b1-1b0b-4fd4-8f76-1d6a3c5a0c05"},
     }
     document = _document()
     document["transcoder"]["inputs"][0]["mxlTap"] = tap

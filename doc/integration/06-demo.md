@@ -169,8 +169,10 @@ the CPU compositor 9 of 10 were clean and one had a single black picture at each
 - **A cut back to camera A can show one black picture** (40 ms, R39), seen with the CPU compositor.
 - **Do not switch the production off and on more than the demo needs**: Strom keeps about 45 MiB more after each time (R42), and this host
   has little free memory. Start the stack fresh before the demo.
-- **Do not claim** that MXL is cheaper than plain Nandi (no fair comparison has been made), that SCTE-35 from a camera passes the mixer (it
-  does not), or that the lip-sync is exact: through the whole chain the sound is about 29 ms late at the median and within 80 ms in 15 of 15
+- **Camera SCTE-35** passes the mixer when the stack is started with `CUES=1` and the cue data flow ids are set in Studio (or
+  `PRECREATE=1`). The demo's test cameras send no cues, so there is nothing to show with them. Run on the CPU compositor at 720p25
+  only ([41](../codebase/41-mxl-integration.md#camera-cues-through-the-strom-mixer)).
+- **Do not claim** that MXL is cheaper than plain Nandi (no fair comparison has been made) or that the lip-sync is exact: through the whole chain the sound is about 29 ms late at the median and within 80 ms in 15 of 15
   cold starts with the AAC fix, 60 ms and 11 of 15 without it. `utpl/transcoder:mxl`, `utpl/transcoder-test:mxl` and the Nandi UI
   container have the fix since 2026-12-02.
 - **A failing MXL output stops the whole Strom programme** (R02). Do not pull one on screen. OpenLive refuses an activation that names a

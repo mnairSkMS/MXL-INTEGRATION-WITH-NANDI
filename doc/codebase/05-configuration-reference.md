@@ -190,7 +190,7 @@ Two live URIs enable redundancy/fallback and require compatible live protocols. 
 
 ### Input MXL tap
 
-`inputs[n].mxlTap` copies an input's **decoded** media into [MXL](41-mxl-integration.md) flows that other processes can read. It is **Runtime verified** (fourteen tests, recorded in [41](41-mxl-integration.md#source-tap-step-2)). Parser: `parser.cpp` (the `mxlTap` block, next to `role` and `offAir`); parameters: `MxlTapParameters` in `input.h`; media graph: `stream/input/base.cpp` (`_createMxlTap`, `linkSrcPad`) and `mxltap.cpp`.
+`inputs[n].mxlTap` copies an input's **decoded** media into [MXL](41-mxl-integration.md) flows that other processes can read. It is **Runtime verified** (sixteen tests, recorded in [41](41-mxl-integration.md#source-tap-step-2)). Parser: `parser.cpp` (the `mxlTap` block, next to `role` and `offAir`); parameters: `MxlTapParameters` in `input.h`; media graph: `stream/input/base.cpp` (`_createMxlTap`, `linkSrcPad`) and `mxltap.cpp`.
 
 ```json
 "mxlTap": {

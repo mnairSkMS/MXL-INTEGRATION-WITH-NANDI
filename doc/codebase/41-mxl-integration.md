@@ -579,8 +579,9 @@ air goes into the programme (register R17).
   cue from a camera that is off air, such as the return from a break, is not passed on.
 - **Engine changes.** `mxl_carrier::Deduper` remembers a cue's splice time, so a cue that a mixer takes away at a cut and brings
   back is not taken twice. `mxl_carrier::CueQueue` dropped a cue as stale 3 s after it came even while frames were carrying it, so a
-  reader that started later (a cut to that camera) got nothing for any cue sent more than 3 s ahead; only a cue no frame has had is
-  now dropped. That fault was in the engine since Step 5.
+  reader that started later (a cut to that camera) got nothing for any cue sent more than 3 s ahead. Once a frame has had a cue its
+  age no longer counts; one whose splice is more than 3 s past is still dropped, so a source that returns after a gap does not send
+  it late. That fault was in the engine since Step 5.
 - **Where.** Strom `backend/src/blocks/builtin/mxl/` (`cues.rs`; `reader.rs`, moved out of `input.rs`; `output.rs`); OpenLive
   `dataFlowId` on `mxl` sources and outputs; one Studio field; engine `mxltap.cpp`, `channel.cpp`, parser; `CUES=1` in
   `tests/manual/mxl/demo-stack.sh`.
@@ -592,7 +593,7 @@ output is checked by `cue_check.py`, which reads from each picture what the mixe
 
 | Run | Result |
 |---|---|
-| `openlive-chain.sh mixercues` (cuts) | Every cue due came out once, none of an off-air camera: on air throughout 7, cut away before the splice 4, cut to after the cue was sent 4, away over 1.5 s and back 4, off air throughout 4. Largest distance from the right picture 16.8 ms (10 cues), limit 45 |
+| `openlive-chain.sh mixercues` (cuts) | Every cue due came out once, none of an off-air camera: on air throughout 7, cut away before the splice 4, cut to after the cue was sent 4, away over 1.5 s and back 4, off air throughout 4. Largest distance from the right picture 11 and 17 ms in two runs (10 cues each), limit 45 |
 | `openlive-chain.sh mixereffects` (14 s fade, fade to black, picture-in-picture) | Every rule held: incoming camera of a fade 2 and outgoing 1, faded to black 2, background of a picture-in-picture 4 and inset 5. Distance from the picture 3.2 ms (only 1 cue could be compared) |
 | `openlive-chain.sh run` (no cues) | 46 checks, no failure. One earlier run that day had one repeated picture in the four outputs; it did not come back |
 
@@ -601,7 +602,9 @@ output is checked by `cue_check.py`, which reads from each picture what the mixe
 - **Engine tests.** The new `tap/16-scte-alignment` (a source's cues through its tap land within 45 ms, measured 8 to 33; a cue
   made in that channel arrives 48 to 72 ms from where the channel's own output puts it), `input/13-scte-data`,
   `input/14-scte-alignment`, `worker/07-cue-worker-restart` and `mxl/programme` (7 of 7) pass with the `CueQueue` change. `mxl/tap`
-  16 of 16 was run before it.
+  16 of 16 was run before it. The last adjustment of that change (a splice long past is still dropped) came after `mixereffects`,
+  `run`, `input/14` and `mxl/programme`; `ctest`, `tap/16`, `input/13`, `worker/07` and `mixercues` were run again with it. The
+  API config tests (50) and the web form's mapper tests (25) keep a tap's `data` block.
 - **Demo stack.** `demo-stack.sh` with `CUES=1` and `PRECREATE=1` started, activated, wrote the programme's cue data and ran 30 s
   without a warning from MXL Output.
 - **A source later than its `delayMs` freezes in the mixer.** Seen when the cue cameras published through an output of type `mxl`:

@@ -378,9 +378,10 @@ std::vector<Cue> CueQueue::forFrame(uint64_t frameRunningTime) {
         int32_t countdown = 0;
 
         if (it->framesLeft < 0) {
-            // Not carried by any frame yet. If the frames only come now, long after the cue, it is stale.
+            // A cue no frame has had is stale when the frames only come long after it. Carried or not, one whose splice is long
+            // past is stale: after a gap in the frames it would otherwise go out as a splice for now.
             const bool oldCue     = ! it->carried && it->addedAt != NONE && frameRunningTime > it->addedAt && frameRunningTime - it->addedAt > STALE_NS;
-            const bool pastSplice = ! it->carried && it->splice != NONE && frameRunningTime > it->splice && frameRunningTime - it->splice > STALE_NS;
+            const bool pastSplice = it->splice != NONE && frameRunningTime > it->splice && frameRunningTime - it->splice > STALE_NS;
 
             if (oldCue || pastSplice) {
                 this->_stale++;
