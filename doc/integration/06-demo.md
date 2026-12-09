@@ -182,6 +182,19 @@ the CPU compositor 9 of 10 were clean and one had a single black picture at each
   `demo-stack.sh` sets 3600.
 - Sound and picture of the test sources are synthetic (tones, test pattern); no speech, so no lip movement to compare.
 
+## Real cameras: set the delays before going live
+
+A camera's delay is how long the mixer waits for its picture. A camera that arrives well after it can freeze on air, and Studio warns
+about it ([03](03-openlive-backend.md#a-late-source-is-reported-to-the-operator-2026-12-08)).
+
+**A new delay takes effect only when the production is deactivated and activated again, which stops the mixer for every camera.** While
+it is off, the programme outputs carry black and silence. The pop-up says to set a longer delay and activate again: do not do that on air.
+
+- **Before the show:** rehearse with all the real cameras, and raise any delay the pop-up asks for. Keep a controller screen open for at
+  least half a minute, since the warning returns every 30 s. Check that every camera's picture moves.
+- **During the show:** if a camera freezes, cut to another one and leave it off air until there is a safe break. Its sound leaves the
+  programme with the cut only where AFV is on for it.
+
 ## Before the day
 
 Done on 2026-12-02: `utpl/transcoder:mxl` and `utpl/transcoder-test:mxl` rebuilt with the AAC fix

@@ -88,7 +88,8 @@ in 40 s; with `CAM_OUTPUT=0` (cameras on time) it was told nothing. Also seen on
 `CAM_OUTPUT=1`.
 
 Limits: the pop-up lasts 6 s and returns every 30 s while the source stays late; nothing is shown where no controller screen is open,
-and a screen opened later waits for the next warning; only MXL sources are covered.
+and a screen opened later waits for the next warning; only MXL sources are covered. Applying the suggested delay needs a deactivate and
+activate, which stops the whole mixer: see [what to do before and during a show](06-demo.md#real-cameras-set-the-delays-before-going-live).
 
 ## Open
 
