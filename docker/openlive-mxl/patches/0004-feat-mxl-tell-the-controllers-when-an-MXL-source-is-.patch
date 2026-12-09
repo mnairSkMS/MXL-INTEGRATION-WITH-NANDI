@@ -1,4 +1,4 @@
-From 5d84f1efd2e9df8ffb7e2bb232987a899504a25b Mon Sep 17 00:00:00 2001
+From 6bd49c5340d92ff13040929813a3ab420c6abaa5 Mon Sep 17 00:00:00 2001
 From: mnairSkMS <309693688+mnairSkMS@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 18:49:17 +0530
 Subject: [PATCH] feat(mxl): tell the controllers when an MXL source is later
@@ -16,7 +16,7 @@ Strom's MXL Input warns when a source's video stays later than its delay, becaus
 
 diff --git a/src/__tests__/meter-relay-late-source.test.ts b/src/__tests__/meter-relay-late-source.test.ts
 new file mode 100644
-index 0000000..2a605ee
+index 0000000..975d2ff
 --- /dev/null
 +++ b/src/__tests__/meter-relay-late-source.test.ts
 @@ -0,0 +1,103 @@
@@ -86,7 +86,7 @@ index 0000000..2a605ee
 +  await flush();
 +}
 +
-+const cameraA = 'Cam A is arriving late and may freeze on air. Set its delay to at least 1000 ms, then activate the production again.';
++const cameraA = 'Cam A is arriving late and may freeze on air. Set its delay to at least 1000 ms. It applies when the production is activated again, which stops every camera: wait for a break.';
 +
 +beforeEach(async () => {
 +  broadcasts.length = 0;
@@ -167,7 +167,7 @@ index 5ac045c..cea4ed8 100644
            if (flow_id !== entry.flowId) return;
 diff --git a/src/services/mxl-late.ts b/src/services/mxl-late.ts
 new file mode 100644
-index 0000000..39c5406
+index 0000000..bfa826e
 --- /dev/null
 +++ b/src/services/mxl-late.ts
 @@ -0,0 +1,50 @@
@@ -200,7 +200,7 @@ index 0000000..39c5406
 +}
 +
 +export function lateInputText(name: string, neededMs: number): string {
-+  return `${name} is arriving late and may freeze on air. Set its delay to at least ${neededMs} ms, then activate the production again.`;
++  return `${name} is arriving late and may freeze on air. Set its delay to at least ${neededMs} ms. It applies when the production is activated again, which stops every camera: wait for a break.`;
 +}
 +
 +/** The name of the source on a mixer pad, or the input's number when it cannot be read. */

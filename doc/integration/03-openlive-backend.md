@@ -81,7 +81,7 @@ Strom's MXL Input warns when a source stays later than its delay, which can free
 `ERROR` controller message that names the source and the delay it needs (`src/services/mxl-late.ts`); other pipeline warnings are not
 forwarded. Studio shows it as a pop-up, with no change to Studio:
 
-> Cam A is arriving late and may freeze on air. Set its delay to at least 1000 ms, then activate the production again.
+> Cam A is arriving late and may freeze on air. Set its delay to at least 1000 ms. It applies when the production is activated again, which stops every camera: wait for a break.
 
 Type check and all 2329 tests pass. `openlive-chain.sh late` on the rebuilt images: a controller was told about both late cameras, twice
 in 40 s; with `CAM_OUTPUT=0` (cameras on time) it was told nothing. Also seen on Studio's controller screen with `demo-stack.sh` and

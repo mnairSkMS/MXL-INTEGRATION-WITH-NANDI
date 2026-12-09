@@ -188,7 +188,8 @@ A camera's delay is how long the mixer waits for its picture. A camera that arri
 about it ([03](03-openlive-backend.md#a-late-source-is-reported-to-the-operator-2026-12-08)).
 
 **A new delay takes effect only when the production is deactivated and activated again, which stops the mixer for every camera.** While
-it is off, the programme outputs carry black and silence. The pop-up says to set a longer delay and activate again: do not do that on air.
+it is off, the programme outputs carry black and silence. The pop-up says to set a longer delay, which applies when the production is
+activated again, and to wait for a break: do not do that on air.
 
 - **Before the show:** rehearse with all the real cameras, and raise any delay the pop-up asks for. Keep a controller screen open for at
   least half a minute, since the warning returns every 30 s. Check that every camera's picture moves.

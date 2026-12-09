@@ -136,3 +136,11 @@ Run with a debug build of Strom mounted into the image, `openlive-chain.sh flows
 
 The Strom image was rebuilt with it the same day. With late cameras at the 1000 ms it asks for, the mixer's flow had 750 pictures in
 30 s with none repeated, and there was no warning. OpenLive passes the warning to Studio ([03](03-openlive-backend.md)).
+
+**Not made: MXL Input raising a late source's delay by itself (looked at 2026-12-09).** It would stop the freeze after the first seconds,
+but MXL Output writes each camera's cue grains at the picture's time plus `data_source_delays_ms` (the delay set for that input, see
+`cues.rs`). A delay raised inside MXL Input would move the picture and leave the cues behind, so that camera's cues would fall on
+the wrong pictures without any message. The picture would also drift out of line with the other cameras by the extra delay, and
+would jump once when the delay is raised. A fix needs the cue path to follow the raised delay and a test with a late camera that
+carries cues, which `openlive-chain.sh late` does not have (`CAM_OUTPUT=1` cameras write no cue data). Until then the operator sets
+the delay.
