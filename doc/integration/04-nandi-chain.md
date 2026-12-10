@@ -148,6 +148,48 @@ scratch build of the fixed one (`ENGINE_BUILD`, same image otherwise), alternati
 - These runs used `STROM_GPU=1`, the same as the earlier comparison. The runs were interleaved with CUT/AUTO runs and AAC cases, one at a
   time (the host lock), so the host was never loaded by two jobs.
 
+### Where a channel's own start-to-start offset comes from (R04c, traced 2026-12-10)
+
+One channel (UDP H.264/AAC source with a flash and a beep every 4 s, one TS output, no MXL, no mixer), started many times against one
+running source with the probe `tests/tests/audio/start_spread` (runs only with `PROBE=1`), GStreamer logs kept per start.
+
+**It is not an offset per start: it steps during a run.** With 60 s captures (15 flash and beep pairs each), the sound starts level with
+the picture (0 to 2 ms) and later steps once by about 20 ms (sound later), 10 to 25 s after the channel started, in 3 of 4 starts; the
+fourth stayed level. With light logging the values read were 0 to 34 ms of late sound, never early. The source read 0 ms in every pair.
+(Runs that logged every buffer read up to 16 ms early: the logging load itself moved the timing, so those are left out.)
+
+**Mechanism, confirmed in three starts.**
+
+1. **The input's timestamps are stretched.** `tsdemux` (its `mpegtspacketizer`) corrects for clock skew between the sender and this host,
+   from the PCR. With the test source on the same host its estimate grows from 0 to 25 to 35 ms in the first 27 s and is still rising
+   slowly. Both streams' timestamps move by the same amount (video +29.0 ms, audio +28.9 ms over 27 s in one start), so this alone changes
+   nothing between picture and sound.
+2. **Picture and sound each keep their own regular cadence.** The compositor outputs a fixed 40 ms grid and puts each picture in the slot
+   its timestamp falls in; `encodebin` puts an `audiorate` in front of every audio encoder, which stamps the sound sample after sample.
+   While the stretch grows, both simply let the timestamps slide against their cadence: the picture's position in its slot and the
+   sound's distance to its timestamps change by the same amount in opposite directions (their sum held at -1 to -2 ms for 10 to 20 s in
+   each start), and the output stays level.
+3. **The sound corrects in 20 ms steps, the picture in 40 ms steps, at different moments.** When the sound's distance reaches
+   `encodebin`'s `audio-jitter-tolerance` (20 ms, the default), `audiorate` inserts 20 ms of silence: from then on the sound is 20 ms later
+   than the picture. In each of the three starts the output stepped from -1 or -2 ms to -21 to -23 ms between the two flash pairs around
+   that moment (10, 18 and 20 s after the start). The picture would step by 40 ms when its slot position passes a whole picture (not
+   reached in 30 s; it was at -35 ms in one start).
+
+So the offset depends on how far the input's skew estimate has moved since the start and on where each cadence stood when the channel
+started; the 0 to 35 ms of `audio/aac_delay` fit that. Both steps are made in our channel (the compositor and the encoders' `encodebin`),
+the stretch by `tsdemux`.
+
+**What it means for the chain's lip-sync figures.** `openlive-chain.sh sync` captures for 28 s, starting about 15 s after the programme
+channel is up, so a run's median can mix readings from before and after a step; a step can also come later than the capture. The 15 of 15
+within the limit is therefore not a reading of the settled state. The camera channels have the same kind of input (`tsdemux`) and their
+taps have an `audiorate` of their own (`mxltap.cpp`, GStreamer's default tolerance unless set); the programme channel reads MXL (no
+`tsdemux`), and its share of the chain's spread (39 to 77 ms after the mixer) is not explained by this.
+
+**Not done yet: a fix.** To confirm by changing one thing at a time, each measured with the probe over many starts and a minute or more:
+a lower or zero `audio-jitter-tolerance` together with a way to keep the sound with its timestamps without gaps, and the `tsdemux` stretch
+itself (`ignore-pcr`, or a gentler first estimate). A real sender's clock does drift from this host's, so some correction will stay; the
+aim is that picture and sound make the same one at the same time.
+
 ## Repeated pictures from the mixer
 
 Reading camera A's flow and the mixer's output flow side by side, camera A's flow had no repeated or skipped picture in any reading; the
