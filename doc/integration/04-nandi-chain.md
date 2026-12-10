@@ -202,11 +202,38 @@ beep in ms (negative: sound late):
   that comes before the gap at the start, so where the steady pictures fall in it differs from start to start (3 to 34 ms here), and
   moves when the skew estimate moves.
 
-**Not done yet: a fix.** Two changes, both in our channel, then measured together with the probe: keep the sound with its timestamps
-(a small `audio-jitter-tolerance`), and make the picture's error small and centred (show the nearest picture, for example by moving
-the compositor's input half a picture later, and set the grid from the steady pictures rather than from the one before the gap).
-Expected: within about half a picture (20 ms) either way at any moment, instead of 0 to 40 ms late. The `tsdemux` stretch is a third
-place to look (`ignore-pcr`, or a gentler first estimate); a real sender's clock does drift from this host's, so some correction stays.
+**A candidate change, tried and not adopted (2026-12-10).** A scratch build of d1738c0 with two changes in our channel:
+`audio-jitter-tolerance` 1 ms on every flowline's `encodebin` (the sound stays with its timestamps), and the compositor's programme
+layer set half a frame later (it shows the nearest picture rather than the one before). Kept as a patch outside the repository.
+
+| | Stock (or the same build without the change) | With the change |
+|---|---|---|
+| Probe (UDP TS source), 6 starts of 60 s, every flash and beep pair | 0 to -34 ms; steps of 20 ms | -16 to +19 ms; no steps |
+| `audio/aac_delay`, TS output against the source | 0 to -35 ms (2026-12-01) | +18, +18, -6, -9 ms |
+| Programme MXL flows (`input/02` channel A, `programme/03`), two runs each | +7, -2, +1, +4 ms | **-15, -20, -11, -17 ms** |
+| On-air output in the same tests | 0, -22, -22, -22 ms | -19, -19, -15, -18 ms |
+| `mxl/input/15-start-sync`, two runs of 10 starts | -31 to 0, and +3 to +42 ms | -12 to +21, and +23 to +53 ms |
+| 1 kHz tone, 1 ms dips below half level, 4 starts of 60 s | 0 | 2 in all |
+
+- **It helps a TS input and hurts a clean one.** Where the input's timestamps slide (a UDP TS input), the change keeps the sound
+  within about 20 ms either way of the picture. Where the pictures already sit on the compositor's grid (sources made in the
+  pipeline, as in the programme and MXL input tests), the half-frame move adds an error of about the same size: the programme
+  MXL flows went from about 0 to about -17 ms. The compositor's grid is set by the first picture it gets, so any fixed offset of its
+  input keeps the grid in step with that picture; nearest-picture placement needs the grid set independently of it.
+- **`mxl/input/15` is not changed by it:** its readings move by about 40 ms from run to run on both engines; that part comes from the
+  writing channel's own start (channel A, started once per run), not from the reading channel.
+- The 1 ms tolerance on its own removes the 20 ms steps (the 1 ms test above); it leaves the picture's 0 to 40 ms, and corrects the
+  sound in 1 ms steps (4 to 68 in the first minute while an input settles; a dropped millisecond makes a phase jump that the dip
+  count does not see).
+- Suites on the change: `mxl/input` 15 of 15, `mxl/tap` 16 of 16, `mxl/programme` 6 of 7 (`07-scte-data` then 3 of 3, as on stock),
+  `mxl/worker` 10 of 10, `audio` 16 of 16 and `scte` 8 of 9 with a stand-in `media/bbb.mov` (`scte/filter/passthrough` 2 of 3 on
+  the change and on stock, R34); SCTE placement through MXL (`input/14`) 30.9, 10.9, 10.4 ms against stock 33.6, 4.3, 12.5 ms.
+  Overlay graphics would sit 20 ms ahead of the programme picture (their layers are not moved). Not run: the chain, the overlay,
+  squeeze, slate and playlist suites.
+
+**Next.** The picture side needs the compositor's grid set from the steady pictures (or from the clock) rather than from the first
+picture, then nearest-picture placement, measured on both kinds of source; the sound side is the 1 ms tolerance, with a check for
+clicks on a source over a jittery network. The `tsdemux` stretch and the MXL output's own start offset are the other two parts.
 
 ## Repeated pictures from the mixer
 
