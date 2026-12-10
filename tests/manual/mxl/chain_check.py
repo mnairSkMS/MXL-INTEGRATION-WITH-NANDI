@@ -83,7 +83,8 @@ def report(flashes, beeps):
         sys.exit(f"only {len(d)} flash and beep pairs ({len(flashes)} flashes, {len(beeps)} beeps)")
     median = d[len(d) // 2]
     print(f"picture minus sound: median {median:+.0f} ms, {d[0]:+.0f}..{d[-1]:+.0f} ms over {len(d)} pairs")
-    sys.exit(0 if abs(median) <= 80 else 1)
+    # The whole chain's limit (agreed 2026-12-10, EBU R37): sound at most 40 ms early and 60 ms late.
+    sys.exit(0 if -40 <= median <= 60 else 1)
 
 
 def box_steps(positions):

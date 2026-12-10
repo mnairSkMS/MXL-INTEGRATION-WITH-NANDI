@@ -173,7 +173,8 @@ the CPU compositor 9 of 10 were clean and one had a single black picture at each
   `PRECREATE=1`). The demo's test cameras send no cues, so there is nothing to show with them. Run on the CPU compositor at 720p25
   only ([41](../codebase/41-mxl-integration.md#camera-cues-through-the-strom-mixer)).
 - **Do not claim** that MXL is cheaper than plain Nandi (no fair comparison has been made) or that the lip-sync is exact: through the whole chain the sound is about 29 ms late at the median and within 80 ms in 15 of 15
-  cold starts with the AAC fix, 60 ms and 11 of 15 without it. `utpl/transcoder:mxl`, `utpl/transcoder-test:mxl` and the Nandi UI
+  cold starts with the AAC fix, 60 ms and 11 of 15 without it. Those 15 starts (3 ms early to 48 ms late) are also inside the chain's
+  limit agreed on 2026-12-10, at most 40 ms early and 60 ms late ([04](04-nandi-chain.md#limits-for-the-whole-chain-agreed-2026-12-10)); 15 starts are not a soak. `utpl/transcoder:mxl`, `utpl/transcoder-test:mxl` and the Nandi UI
   container have the fix since 2026-12-02.
 - **A failing MXL output stops the whole Strom programme** (R02). Do not pull one on screen. OpenLive refuses an activation that names a
   running camera's flow as an output.

@@ -574,9 +574,10 @@ air goes into the programme (register R17).
   that is, it asks the compositor (`samples-selected`). Matching by time stamp found nothing: a source that arrives late is composed
   into later frames. The mixer is not changed, and Strom does not parse the cues.
 - **Programme side.** `inputs[n].transport.mxl.data.flowId`, as for any MXL input.
-- **Rules** (my choice, open to change). During a transition the incoming input's cues are taken from its start; with a
+- **Rules** (confirmed by the owner on 2026-12-10, as built). During a transition the incoming input's cues are taken from its start; with a
   picture-in-picture, the background input's; during fade to black, none. A cue already passed on is not taken back by a cut. A later
-  cue from a camera that is off air, such as the return from a break, is not passed on.
+  cue from a camera that is off air, such as the return from a break, is not passed on. The owner kept both of the last two as they are: a cue
+  that has gone out stays even if the mixer cuts away before its splice, and a return cue from a camera that is off air is lost.
 - **Engine changes.** `mxl_carrier::Deduper` remembers a cue's splice time, so a cue that a mixer takes away at a cut and brings
   back is not taken twice. `mxl_carrier::CueQueue` dropped a cue as stale 3 s after it came even while frames were carrying it, so a
   reader that started later (a cut to that camera) got nothing for any cue sent more than 3 s ahead. Once a frame has had a cue its

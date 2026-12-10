@@ -17,6 +17,26 @@ source -> Nandi camera A (mxlTap) -> MXL -+
 source -> Nandi camera B (mxlTap) -> MXL -+
 ```
 
+## Limits for the whole chain (agreed 2026-12-10)
+
+Pass or fail for the chain from a camera's source to the programme's outputs, through the mixer. Gate A (agreed 2026-11-11,
+[step 5 plan](../mxl/step5-plan-2026-11-11.md)) covers only the encoder worker against the same channel in one process; these are the
+chain's own. Before this, the chain's checks used 80 ms of sound against picture, either way, as a provisional limit.
+
+| What | Limit | Result so far |
+|---|---|---|
+| Sound against picture, every output, every start | at most 40 ms early and 60 ms late (EBU R37) | 3 ms early to 48 ms late in 15 of 15 cold starts with the AAC fix: met, over 15 runs, not a soak |
+| Pictures | no black, frozen or repeated picture in 24 hours at 720p25 | one black picture at a cut back to camera A in 1 of 10 switch runs with the CPU compositor (R39): not met |
+| Switching | every command executed; the programme reacts within 100 ms | 89 of 89 in each 30-minute rehearsal; the controller's CUT reaches the mixer at once and the sound starts to change 75 ms after it: met |
+| Ad markers | within one frame of the right picture (Gate A's SCTE limit) | 11 and 17 ms in the cut and effects tests, against the test's 45 ms: met |
+| Long run | 24 hours with no container restart; memory level after the first hour | longest run 30 minutes: not tested |
+| Faults | a failed camera or output never stops the programme; a restarted camera is back within 5 s | camera: met; output: not met (R02) |
+| CPU | no limit; recorded with each run (the host is shared) | |
+| Delay from camera to viewer | none yet: measure first, then set it | not measured |
+
+`chain_check.py` (`lipsync`, `flowsync`) fails a run whose median is outside 40 ms early to 60 ms late since 2026-12-10; the results
+recorded below were read against 80 ms.
+
 ## The check
 
 [tests/manual/mxl/openlive-chain.sh](../../tests/manual/mxl/openlive-chain.sh) `[run|sync|flows|cues|switch|mixercues|mixereffects]`, media checks in
