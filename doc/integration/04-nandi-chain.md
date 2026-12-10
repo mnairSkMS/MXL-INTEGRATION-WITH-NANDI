@@ -185,10 +185,28 @@ within the limit is therefore not a reading of the settled state. The camera cha
 taps have an `audiorate` of their own (`mxltap.cpp`, GStreamer's default tolerance unless set); the programme channel reads MXL (no
 `tsdemux`), and its share of the chain's spread (39 to 77 ms after the mixer) is not explained by this.
 
-**Not done yet: a fix.** To confirm by changing one thing at a time, each measured with the probe over many starts and a minute or more:
-a lower or zero `audio-jitter-tolerance` together with a way to keep the sound with its timestamps without gaps, and the `tsdemux` stretch
-itself (`ignore-pcr`, or a gentler first estimate). A real sender's clock does drift from this host's, so some correction will stay; the
-aim is that picture and sound make the same one at the same time.
+**Checked by changing the sound's tolerance (2026-12-10).** A scratch build of the engine at dd2038e that reads
+`audio-jitter-tolerance` from the environment (an experiment, not committed), the probe run 5 starts of 60 s for each value, flash minus
+beep in ms (negative: sound late):
+
+| `audio-jitter-tolerance` | What the sound against the picture did |
+|---|---|
+| 20 ms (the default) | steps of 20 ms as before: -2 to -22, 0 to -20, -3 to -23; one start stayed at 0, one at -34 throughout |
+| 1 ms | no steps; it moves smoothly while the skew estimate moves, then holds: -13 to -31, -13 to -26, -24, -3, -34 |
+| 10 s (never correct) | not usable: the half-second gaps at the start are no longer filled, so almost no flash and beep pairs matched |
+
+- **The 20 ms steps are the sound's tolerance:** confirmed. With 1 ms the sound follows its timestamps and never steps.
+- **What is left is the picture.** With 1 ms the output equals, within a millisecond or two, how far the compositor moved the pictures
+  in its grid (-24 and -24, -3 and -3, -34 and -34; -7 to -30 against -13 to -31 in a start whose skew estimate moved). The compositor
+  shows each picture from the start of the 40 ms slot its timestamp falls in, so up to 40 ms early, and the grid is set by a picture
+  that comes before the gap at the start, so where the steady pictures fall in it differs from start to start (3 to 34 ms here), and
+  moves when the skew estimate moves.
+
+**Not done yet: a fix.** Two changes, both in our channel, then measured together with the probe: keep the sound with its timestamps
+(a small `audio-jitter-tolerance`), and make the picture's error small and centred (show the nearest picture, for example by moving
+the compositor's input half a picture later, and set the grid from the steady pictures rather than from the one before the gap).
+Expected: within about half a picture (20 ms) either way at any moment, instead of 0 to 40 ms late. The `tsdemux` stretch is a third
+place to look (`ignore-pcr`, or a gentler first estimate); a real sender's clock does drift from this host's, so some correction stays.
 
 ## Repeated pictures from the mixer
 
