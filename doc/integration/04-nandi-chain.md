@@ -235,6 +235,51 @@ layer set half a frame later (it shows the nearest picture rather than the one b
 picture, then nearest-picture placement, measured on both kinds of source; the sound side is the 1 ms tolerance, with a check for
 clicks on a source over a jittery network. The `tsdemux` stretch and the MXL output's own start offset are the other two parts.
 
+### Nearest-picture placement with a 1 ms tolerance: tried and not adopted (2026-12-11)
+
+A scratch build of 0974986, against the test image's engine ("stock", built 2026-12-08). Two versions:
+
+- **A:** the compositor takes its grid from the first picture as before, then presents every later picture half a frame later, so each
+  lands in the nearest output frame; `encodebin`'s `audio-jitter-tolerance` is 1 ms.
+- **B:** A, and the MXL output's own `audiorate` (`mxltap.cpp`, default tolerance 40 ms) at 1 ms too.
+
+Sound against picture, flash minus beep in ms (negative: sound late), three runs of each test:
+
+| Test and point measured | Stock | A | B |
+|---|---|---|---|
+| `mxl/programme/03`, programme MXL flows | 7, 0, 5 | 9, 46, 47 | 19, 18, 9 |
+| `mxl/programme/03`, on-air output | -26, -20, -22 | 1, 12, 12 | 11, 12, 3 |
+| `mxl/input/02`, channel A's MXL flows | 6, 4, 6 | 46, 8, 45 | 14, 10, 0 |
+| `mxl/input/02`, channel A's on-air output | -20, 1, 1 | 9, 4, 8 | 9, 8, 1 |
+| `mxl/input/02`, channel B's output | 1, -27, -13 | 37, -4, 29 | 24, 4, -12 |
+| `mxl/input/15`, channel B's output, 30 starts | -32 to 38 | -15 to 56 | -15 to 24 |
+
+- A puts the MXL flows past the limit (sound 45 to 47 ms early in 4 of 6 runs, limit 40). B does not.
+- On the TS probe (`audio/start_spread`, 4 starts of 60 s) stock held 38, 35, 33 and 20 ms of late sound; B ended at -2, 5, 9 and
+  15 ms, and in two of its starts stepped once by about 37 ms (-19 to 19 and -18 to 18, 12 to 20 s after the start: the picture moving
+  by one frame). Stock made none of the 20 ms steps in this run, so it does not show whether B removes them.
+
+**Clicks: B fails.** A steady 440 Hz tone, breaks in the waveform counted in the encoded output and in the MXL audio flow (the
+detector finds a 1 ms cut and 1 ms of inserted silence; the source as received had none). The source's clock was set 0.05 % slow and
+fast (`ffmpeg -readrate`), 2 starts of 60 s each. Breaks per start:
+
+| Source clock | Engine | Encoded output | MXL audio flow |
+|---|---|---|---|
+| 0.05 % slow | B | 23, 23 | 27, 26 |
+| 0.05 % slow | stock | 2, 2 (the two edges of one 20 ms insert) | 0, 0 |
+| 0.05 % fast | B | 27, 27 | 27, 26 |
+| 0.05 % fast | stock | 1, 1 | 0, 0 |
+
+Each correction is a cut or a piece of silence, so the tolerance sets how often the sound breaks: the tolerance divided by the clock
+difference. At this test's 500 ppm that is every 2 s with 1 ms, every 40 s with 20 ms and every 80 s with 40 ms (hence no break on
+stock's MXL flow within a minute). At 50 ppm it would be every 20 s, every 7 minutes and every 13 minutes (calculated, not
+measured). Without a forced drift neither engine had a break, but B made no correction after its first 5 s, so that run says nothing
+about corrections. A same-host source does get them while the input's skew estimate settles (4 to 68 in a first minute, 2026-12-10).
+
+**State.** Not adopted; the engine is unchanged. Stock was inside the whole chain's limit in every reading above (the closest: 38 ms early in
+`input/15`, limit 40). Closer lip-sync without breaks would need the sound resampled to follow its timestamps rather than cut and
+padded. The patch and the runs are kept outside the repository.
+
 ## Repeated pictures from the mixer
 
 Reading camera A's flow and the mixer's output flow side by side, camera A's flow had no repeated or skipped picture in any reading; the
