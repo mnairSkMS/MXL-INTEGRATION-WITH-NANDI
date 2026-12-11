@@ -8,15 +8,19 @@ chain_check.py flowsync <log>          the same read straight from a pair of MXL
 chain_check.py flow <file|->           the box in pictures read straight from an MXL flow (raw 320x180 RGB)
 chain_check.py switch <file> [cuts fades]  cuts and fades between camera A (red) and camera B (blue) in the programme's pictures
 chain_check.py followlag <file>        how long after each switch of picture the sound switches (audio-follows-video on)
+chain_check.py watch <url|file> <seconds> [start-up]  the programme's pictures for as long as asked: black, frozen, repeated (sources `watch`)
 chain_check.py tones <file> [follow]   camera A's tone (left) and camera B's (right), level per second, from a capture; with `follow`, the sound must be the camera on air in every second away from a switch
 Prints one line; exit status 1 when it is not what the cameras send.
 """
 import array
 import json
 import math
+import os
 import re
+import select
 import subprocess
 import sys
+import time
 
 W, H = 320, 180  # pictures are scaled to this before they are read
 BOX_STEPS, BOX_STEP_PX, BOX_PX = 76, 16, 64  # the box on camera A: 1280 wide, moves 16 px a picture, 76 positions
@@ -116,8 +120,8 @@ def mean_rgb(frame):
     return [sum(frame[c::3]) // (len(frame) // 3) for c in range(3)]
 
 
-def box_position(frame):
-    row = frame[(H - 22) * W * 3:(H - 21) * W * 3]  # the middle of the box (y = height - 120 + 32 at 720)
+def box_position(frame, line=H - 22):
+    row = frame[line * W * 3:(line + 1) * W * 3]  # the middle of the box (camera A: y = height - 120 + 32 at 720)
     xs = [x for x in range(W) if row[3 * x] > 150 and row[3 * x + 1] > 150 and row[3 * x + 2] > 150]
     if not xs:
         return None
@@ -219,6 +223,200 @@ def switch(path, want_cuts=0, want_fades=0):
     want_cuts, want_fades = int(want_cuts), int(want_fades)
     counted = (len(cuts) == want_cuts and len(fades) == want_fades) if want_cuts or want_fades else bool(cuts and fades)
     sys.exit(0 if counted and not bad and not black and not repeated and not skipped else 1)
+
+
+FREEZE = 12  # pictures the same in a row (half a second): frozen, below that repeated
+FADE = range(14, 31)  # the mixed pictures of a one-second fade, as `switch` has them
+BOX_LINE = {"A": H - 22, "B": H - 47}  # where each camera of the `watch` sources has its box
+
+
+def clock():
+    return time.strftime("%H:%M:%S", time.gmtime()) + " UTC"
+
+
+class Watch:
+    """The programme's pictures one at a time, keeping only what the next one is compared with, so a day of them takes no
+    more memory than a minute. Within one camera's stretch its box must move one step a picture."""
+
+    def __init__(self):
+        self.pictures = 0
+        self.said = {}  # lines printed, by kind
+        self.black = self.black_at_switch = self.freezes = self.longest = self.repeated = self.skipped = self.odd = 0
+        self.cuts = self.fades = 0
+        self.fresh()
+
+    def fresh(self):
+        """Nothing is compared across a break in the reading."""
+        self.camera = self.position = self.on_air = None  # of the last picture; on_air: the last camera seen
+        self.mixed = self.dark = self.same = 0
+        self.darkness = []  # stretches of black waiting to see which camera comes after: (pictures, camera before, time, picture)
+
+    def event(self, kind, text, at=None):
+        self.said[kind] = self.said.get(kind, 0) + 1
+        # a run that has gone wrong must not fill the disk; the counts go on, and one kind of fault does not silence another
+        if self.said[kind] <= 500:
+            print(f"{at or f'{clock()} picture {self.pictures}'}: {text}", flush=True)
+
+    def started(self):
+        """The programme is past its start-up: say what the start showed, and count from here."""
+        print(f"note: picture: at start-up, not counted below: {self.black} black, {self.repeated} repeated, "
+              f"{self.freezes} freezes, {self.odd} unexplained", flush=True)
+        self.black = self.black_at_switch = self.repeated = self.skipped = self.odd = self.cuts = self.fades = 0
+        self.said, self.darkness = {}, []
+        self.freezes = int(self.same >= FREEZE)  # a picture still frozen counts
+        self.longest = 0
+
+    def end_repeat(self):
+        if self.same >= FREEZE:
+            self.longest = max(self.longest, self.same)
+            self.event("freeze ended", f"frozen picture on camera {self.camera} lasted {(self.same + 1) / 25:.2f} s")
+        elif self.same:
+            self.repeated += self.same
+            self.event("repeated", f"{self.same} repeated, camera {self.camera}")
+        self.same = 0
+
+    def end_dark(self):
+        if self.dark:
+            self.darkness.append((self.dark, self.on_air, f"{clock()} picture {self.pictures - self.dark}"))
+        self.dark = 0
+
+    def place_dark(self, after):
+        """Says where each stretch of black was, now that the camera after it is known (None: it never came)."""
+        for length, before, at in self.darkness:
+            if before and after and before != after:
+                self.black_at_switch += length
+                self.event("black at a switch", f"black for {length} picture(s) at the switch from camera {before} to {after}", at)
+            else:
+                self.event("black", f"black for {length} picture(s), camera before: {before}, after: {after}", at)
+        self.darkness = []
+
+    def add(self, picture):
+        self.pictures += 1
+        seen = label(picture)
+        if seen == "K":
+            self.end_repeat()
+            self.camera = None
+            self.black += 1
+            self.dark += 1
+            if self.dark == 25:
+                self.event("long black", "black for a second so far")
+            return
+        self.end_dark()
+        if seen == "M":
+            self.end_repeat()
+            self.camera = None
+            self.mixed += 1
+            if self.mixed == FADE.stop:
+                self.odd += 1
+                self.event("neither camera", "neither camera for more than a fade lasts")
+            return
+        position = box_position(picture, BOX_LINE[seen])
+        if seen == self.camera and position is not None and self.position is not None:
+            step = (position - self.position) % BOX_STEPS
+            if step == 0:
+                self.same += 1
+                if self.same == FREEZE:
+                    self.freezes += 1
+                    self.event("freeze", f"frozen picture on camera {seen}")
+            else:
+                self.end_repeat()
+                if step > 1:
+                    self.skipped += step - 1
+                    self.event("skipped", f"{step - 1} skipped, camera {seen}")
+        else:
+            self.end_repeat()
+        if position is None:
+            self.odd += 1
+            self.event("no box", f"no moving box on camera {seen}")
+        if self.on_air and seen != self.on_air and self.mixed < FADE.stop:
+            if self.mixed <= 1:
+                self.cuts += 1
+            elif self.mixed in FADE:
+                self.fades += 1
+            else:
+                self.odd += 1
+                self.event("odd switch", f"switch to camera {seen} through {self.mixed} mixed pictures")
+        elif seen == self.on_air and 1 < self.mixed < FADE.stop:
+            self.odd += 1
+            self.event("odd mix", f"{self.mixed} mixed pictures within camera {seen}")
+        self.place_dark(seen)
+        self.camera = self.on_air = seen
+        self.position = position
+        self.mixed = 0
+
+
+def watch(source, seconds, startup=None):
+    """Reads `source` (the programme's HLS playlist, or a file) for `seconds`, printing each fault when it is seen, a line a
+    minute, and at the end what passed. A reader that stops is started again; what it missed counts against the share
+    watched, which must be 99 % for a pass. Exit status 1 on a black, frozen, repeated or unexplained picture after the
+    first `startup` seconds (15 for a live source, 0 for a file), which are reported but not counted."""
+    seconds, live = float(seconds), source.startswith("http")
+    startup = round(25 * float(startup if startup is not None else 15 if live else 0))  # in pictures
+    n = W * H * 3
+    w = Watch()
+    asked, first, due, restarts, lost_since = time.monotonic(), None, None, 0, None
+    while True:
+        reader = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", *(["-live_start_index", "-1"] if live else []), "-i", source,
+                                   "-map", "0:v:0", "-fps_mode", "passthrough", "-vf", f"scale={W}:{H}", "-pix_fmt", "rgb24",
+                                   "-f", "rawvideo", "-"], stdout=subprocess.PIPE)
+        pending, why = bytearray(), None
+        while why is None:
+            if live and time.monotonic() - (first or asked) >= seconds:
+                why = "done"
+            elif not select.select([reader.stdout], [], [], 20)[0]:
+                why = "no picture for 20 s"
+            else:
+                chunk = os.read(reader.stdout.fileno(), 1 << 20)
+                if not chunk:
+                    why = "the reader stopped"
+                pending += chunk
+                while len(pending) >= n:
+                    if first is None:
+                        first = time.monotonic()
+                        due = first + 60
+                    if lost_since is not None:
+                        print(f"{clock()} pictures again after {time.monotonic() - lost_since:.0f} s", flush=True)
+                        lost_since = None
+                    w.add(bytes(pending[:n]))
+                    del pending[:n]
+                    if w.pictures == startup:
+                        w.started()
+            if live and due and time.monotonic() >= due:
+                print(f"{clock()} so far: {w.pictures} pictures in {time.monotonic() - first:.0f} s; black {w.black}, "
+                      f"freezes {w.freezes}, repeated {w.repeated}, skipped {w.skipped}", flush=True)
+                due += 60
+        reader.kill()
+        reader.wait()
+        w.end_repeat()
+        w.end_dark()
+        w.place_dark(None)
+        if why == "done" or not live or time.monotonic() - (first or asked) >= seconds:
+            break
+        restarts += 1
+        lost_since = lost_since or time.monotonic()
+        print(f"{clock()} {why}: reading again (not watched until pictures come back)", flush=True)
+        w.fresh()
+        time.sleep(2)
+
+    bad = 0
+
+    def verdict(good, text):
+        nonlocal bad
+        bad += not good
+        print(("ok:   " if good else "FAIL: ") + "picture: " + text)
+
+    if live:
+        share = min(100.0, 100 * w.pictures / (25 * (time.monotonic() - first))) if first else 0.0
+        verdict(share >= 99, f"{share:.1f} % watched ({w.pictures} pictures, reader restarted {restarts} times)")
+    else:
+        verdict(w.pictures > 0, f"{w.pictures} pictures read")
+    verdict(not w.black_at_switch, f"{w.black_at_switch} black at a switch between the cameras")
+    verdict(w.black == w.black_at_switch, f"{w.black - w.black_at_switch} black elsewhere")
+    verdict(not w.freezes, f"{w.freezes} freezes" + (f", longest {(w.longest + 1) / 25:.2f} s" if w.freezes else ""))
+    verdict(not w.repeated, f"{w.repeated} repeated")
+    verdict(not w.odd, f"{w.odd} unexplained (neither camera, or no moving box)")
+    print(f"note: picture: {w.skipped} skipped; switches seen: {w.cuts} cuts, {w.fades} fades")
+    sys.exit(1 if bad else 0)
 
 
 def tones(path, follow=None):
@@ -323,4 +521,4 @@ def lipsync(path):
     report(flashes, beeps)
 
 
-{"picture": picture, "sound": sound, "lipsync": lipsync, "flowsync": flowsync, "flow": flow, "switch": switch, "tones": tones, "followlag": followlag}[sys.argv[1]](sys.argv[2], *sys.argv[3:])
+{"picture": picture, "sound": sound, "lipsync": lipsync, "flowsync": flowsync, "flow": flow, "switch": switch, "watch": watch, "tones": tones, "followlag": followlag}[sys.argv[1]](sys.argv[2], *sys.argv[3:])

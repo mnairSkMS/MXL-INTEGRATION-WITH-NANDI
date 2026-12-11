@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # A rehearsal of the demo stack (tests/manual/mxl/demo-stack.sh): cold start, the production activated, audio-follows-video on, then
 # a CUT or a one-second fade every EVERY seconds for DUR seconds over one controller connection, and once a minute a probe of the
-# HLS media sequences, DASH and the containers' CPU and memory. At the end the SRT output is probed and the stack stopped.
+# HLS media sequences, DASH and the containers' CPU and memory. All the while every picture of the 720p HLS rendition is read
+# (chain_check.py watch) for black, frozen and repeated pictures (the first 15 s, the programme's start-up, are reported but not
+# counted); the cameras send the `watch` sources for that, red and blue with a moving box. At the end the SRT output is probed and the stack stopped.
 #
 #   DUR=1800 tests/manual/mxl/rehearse.sh                  # the CPU compositor, 30 minutes (the demo's choice)
 #   STROM_GPU=1 DUR=1800 tests/manual/mxl/rehearse.sh      # the GPU compositor
 #       env: DUR (seconds, 1800), EVERY (seconds between switches, 20), and the environment of demo-stack.sh (STROM_GPU, SIZE,
 #            CAM_DELAY_MS, ENGINE_BUILD, NANDI_IMAGE, ...); the log directory is printed
 #
-# It does not look at the pictures or the sound: it shows that the stack keeps running, that every switch is executed and that the
-# outputs keep being written. Register of what it was run on: doc/integration/06-demo.md. Exit 0 when every check holds.
+# It shows that the stack keeps running, that every switch is executed, that the outputs keep being written and what the
+# pictures of one of them did. It does not check the sound, nor the pictures of the 360p, DASH and SRT outputs. Register of
+# what it was run on: doc/integration/06-demo.md. Exit 0 when every check holds.
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DUR="${DUR:-1800}"; EVERY="${EVERY:-20}"
 LOGD=$(mktemp -d "${TMPDIR:-/tmp}/rehearse-XXXXXX")
@@ -18,14 +21,19 @@ ok()   { echo "ok:   $*"; }
 fail() { echo "FAIL: $*"; RC=1; }
 note() { echo "note: $*"; }
 STACK=
+WATCH=
 cleanup() {
+    if [ -n "$WATCH" ]; then
+        docker logs "$WATCH" > "$LOGD/picture.log" 2>&1
+        docker rm -f "$WATCH" > /dev/null 2>&1
+    fi
     [ -n "$STACK" ] && kill -TERM "$STACK" 2> /dev/null && wait "$STACK" 2> /dev/null
     note "logs in $LOGD"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-PRECREATE=1 setsid "$HERE/demo-stack.sh" > "$LOGD/stack.log" 2>&1 < /dev/null &
+PRECREATE=1 SOURCES=watch setsid "$HERE/demo-stack.sh" > "$LOGD/stack.log" 2>&1 < /dev/null &
 STACK=$!
 for i in $(seq 1 90); do grep -q "production 'demo' made" "$LOGD/stack.log" && break; sleep 2; done
 PROD=$(grep -o 'prod-[0-9a-f-]*' "$LOGD/stack.log" | head -1)
@@ -35,20 +43,30 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:${OPENLI
 for i in $(seq 1 60); do grep -q 'programme channel is up' "$LOGD/stack.log" && break; sleep 2; done
 grep -q 'programme channel is up' "$LOGD/stack.log" && ok "the programme channel is up" || { fail "no programme channel"; exit 1; }
 
+HLS="http://127.0.0.1:${HLS_PORT:-8088}"
+for i in $(seq 1 30); do curl -sf -m 5 -o /dev/null "$HLS/hls/variant_720p.m3u8" && break; sleep 2; done
+WATCH="watch-$$"
+docker run -d --name "$WATCH" --user 1000:1000 --memory=1g --memory-swap=1g --network host -v "$HERE/chain_check.py:/chain_check.py:ro" \
+    --entrypoint python3 "${NANDI_IMAGE:-utpl/transcoder-test:mxl}" -u /chain_check.py watch "$HLS/hls/variant_720p.m3u8" "$DUR" > /dev/null \
+    && ok "reading every picture of the 720p HLS output" || fail "the picture check did not start"
+
 OL=$(docker ps --format '{{.Names}}' | grep '^openlive-' | head -1)
 docker exec -i -e PROD="$PROD" -e DUR="$DUR" -e EVERY="$EVERY" "$OL" node - < "$HERE/rehearse-controller.js" > "$LOGD/controller.log" 2>&1 &
 CT=$!
-HLS="http://127.0.0.1:${HLS_PORT:-8088}"
 end=$(( $(date +%s) + DUR ))
 while [ "$(date +%s)" -lt "$end" ]; do
     sleep 60
     hi=$(curl -s -m 5 "$HLS/hls/variant_720p.m3u8" | grep -o 'MEDIA-SEQUENCE:[0-9]*' | head -1 | cut -d: -f2)
     lo=$(curl -s -m 5 "$HLS/hls/variant_360p.m3u8" | grep -o 'MEDIA-SEQUENCE:[0-9]*' | head -1 | cut -d: -f2)
     dash=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$HLS/dash/live.mpd")
-    stats=$(docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' 2> /dev/null | grep -E '^(strom|programme|cam-a|cam-b|openlive)-' | sed -E 's/^([a-z-]+)-[0-9]+ /\1 /' | awk '{printf "%s %s %s ; ", $1, $2, $3}')
+    stats=$(docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' 2> /dev/null | grep -E '^(strom|programme|cam-a|cam-b|openlive|watch)-' | sed -E 's/^([a-z-]+)-[0-9]+ /\1 /' | awk '{printf "%s %s %s ; ", $1, $2, $3}')
     echo "$(date +%T) hls720=${hi:-none} hls360=${lo:-none} dash=$dash ; $stats" >> "$LOGD/probe.log"
 done
 wait "$CT"
+watched=$(timeout 120 docker wait "$WATCH" 2> /dev/null)
+docker logs "$WATCH" > "$LOGD/picture.log" 2>&1
+grep -E '^(ok|FAIL|note):' "$LOGD/picture.log" || fail "the picture check gave no result"
+[ "$watched" = 0 ] || RC=1
 
 found=0
 for i in 1 2 3 4 5; do
@@ -80,7 +98,7 @@ else:
         else: ok(f"{k} media sequence {v[0]} to {v[-1]} (one probe)")
     dash = re.findall(r"dash=(\d+)", "\n".join(rows))
     (ok if set(dash) == {"200"} else fail)(f"DASH manifest HTTP {sorted(set(dash))} in {len(dash)} probes")
-    for name in ("strom", "programme", "cam-a", "cam-b", "openlive"):
+    for name in ("strom", "programme", "cam-a", "cam-b", "openlive", "watch"):
         vals = []
         for l in rows:
             mm = re.search(name + r" ([\d.]+)% ([\d.]+)(MiB|GiB)", l)

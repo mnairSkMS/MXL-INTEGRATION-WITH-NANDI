@@ -27,7 +27,7 @@ camera_config() {  # camera_config <name> <video flow> <audio flow> [data flow]
 JSON
 }
 
-# chain_sources <default|sync|demo>: the cameras' pictures and sound, as ffmpeg lavfi sources
+# chain_sources <default|sync|demo|watch>: the cameras' pictures and sound, as ffmpeg lavfi sources
 chain_sources() {
     W=${SIZE%x*}; H=${SIZE#*x}
     case "$1" in
@@ -42,6 +42,14 @@ chain_sources() {
         VIDEO_A="testsrc2=s=$SIZE:r=25"
         AUDIO_A="aevalsrc='0.25*sin(2*PI*440*t)|0':s=48000:c=stereo"
         VIDEO_B="smptehdbars=s=$SIZE:r=25"
+        AUDIO_B="aevalsrc='0|0.5*sin(2*PI*1000*t)':s=48000:c=stereo" ;;
+    watch)
+        # for the long run's picture check (chain_check.py watch): red for camera A, blue for B, each with a white box that
+        # moves every picture, on a row of its own, so that a frozen or repeated picture shows on either camera
+        local box="color=c=white:s=$((64 * W / 1280))x$((64 * H / 720)):r=25[box];[bg][box]overlay=x='mod(n,76)*$((16 * W / 1280))'"
+        VIDEO_A="color=c=red:s=$SIZE:r=25[bg];$box:y=H-$((120 * H / 720))"
+        VIDEO_B="color=c=blue:s=$SIZE:r=25[bg];$box:y=H-$((220 * H / 720))"
+        AUDIO_A="aevalsrc='0.25*sin(2*PI*440*t)|0':s=48000:c=stereo"
         AUDIO_B="aevalsrc='0|0.5*sin(2*PI*1000*t)':s=48000:c=stereo" ;;
     *)
         # red, with a white box that moves 16 pixels (of 1280) every picture, so a repeated or lost picture shows

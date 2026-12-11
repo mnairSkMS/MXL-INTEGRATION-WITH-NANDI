@@ -51,6 +51,26 @@ Ctrl-C stops the stack and removes its containers, volume and network. HLS and D
 Each from a cold start with `PRECREATE=1`: the production activated, audio-follows-video was switched on for both inputs, and one
 controller connection sent a CUT or a one-second fade every 20 s for 30 minutes.
 
+### The picture check, added for the 24-hour run (2026-12-11)
+
+`rehearse.sh` now reads every picture of the 720p HLS rendition (`chain_check.py watch`) and fails on a black, frozen (half a second or
+more), repeated or unexplained picture, or when under 99 % of the run was watched. Black at a switch between the cameras is
+counted apart from black elsewhere. The first 15 s, the programme's start-up, are
+reported but not counted. The cameras send the `watch` sources for it: red and blue, each with a white box that moves every picture.
+The demo stack's own pictures are unchanged. Not checked: sound, and the pictures of the 360p, DASH and SRT outputs.
+
+- **On clips with planted faults** (encoded with x264): one black picture inside a camera's stretch, one at a cut, a cut with three
+  mixed pictures, one picture dropped, one repeated and a 3 s freeze were each reported once, the two black pictures each in
+  its own count; the clean clip passed.
+- **Live, 10 minutes** (`DUR=600`, CPU compositor, before the start-up pictures were set apart): 100 % watched, the reader killed once
+  and back after 2 s; 29 of 29 switches executed and 29 seen in the pictures (20 cuts, 9 fades); no freeze; 7 black and 3 repeated
+  pictures in the first second, and one black picture later, after camera B's stretch (that version did not record the camera
+  after it). The other checks held; the reader took about 105 MiB and up to half a core.
+- **Live, 3 minutes, as it is now** (`DUR=180`, CPU compositor): 99.5 % watched; 8 of 8 switches; nothing at start-up; **one black
+  picture at a switch from camera A to B**, no other fault, and the other checks held. So the run ends in FAIL. R39
+  ([43](../codebase/43-issue-register.md)) had been seen only at cuts back to camera A.
+- **The 24-hour run has not been started.** With the CPU compositor it can be expected to fail on black pictures at switches.
+
 ### Smoke run of 3 minutes, two days before the demo (2026-12-05)
 
 `DUR=180 EVERY=20 tests/manual/mxl/rehearse.sh`, CPU compositor, cold start, with the Nandi UI container up beside it and nothing else heavy
